@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -266,6 +267,54 @@ TEST_F(SubscriptionScopeTest, ALocalOnlyWildcardDoesNotWidenTheMesh) {
   localPublisher->stop();
   publisher->stop();
   watcher->stop();
+}
+
+/* A client served by its exact subscription is skipped by its wildcard, but only
+   where the exact one took the message. Otherwise narrowing one topic would
+   silently take away what the wildcard still asks for. */
+TEST_F(SubscriptionScopeTest, AWildcardCoversWhatANarrowerExactSubscriptionRefuses) {
+  SafeQueue<Envelope> localInbound;
+  auto localExact = startClient(kDownstream, "scope-overlap-local", &localInbound);
+  subscribeScoped(*localExact, "scope-overlap-local", kTopic, Origin::Local);
+  subscribeScoped(*localExact, "scope-overlap-local", std::string(Keys::WILDCARD_TOPIC), Origin::Any);
+  ASSERT_TRUE(localExact->sync(3000ms));
+
+  SafeQueue<Envelope> meshInbound;
+  auto meshExact = startClient(kDownstream, "scope-overlap-mesh", &meshInbound);
+  subscribeScoped(*meshExact, "scope-overlap-mesh", kTopic, Origin::Mesh);
+  subscribeScoped(*meshExact, "scope-overlap-mesh", std::string(Keys::WILDCARD_TOPIC), Origin::Any);
+  ASSERT_TRUE(meshExact->sync(3000ms));
+
+  m_pDownstream->connectToPeer(kUpstream);
+  std::this_thread::sleep_for(700ms);
+
+  auto remote = startClient(kUpstream, "scope-overlap-remote", nullptr);
+  auto local = startClient(kDownstream, "scope-overlap-publisher", nullptr);
+  publish(*remote, "scope-overlap-remote", kTopic, "from-upstream");
+  ASSERT_TRUE(remote->sync(3000ms));
+  publish(*local, "scope-overlap-publisher", kTopic, "from-downstream");
+  ASSERT_TRUE(local->sync(3000ms));
+
+  // Each message reaches each client exactly once: through the exact
+  // subscription where it applies, through the wildcard where it does not.
+  const auto tally = [](SafeQueue<Envelope>& inbound) {
+    std::map<std::string, int> counts;
+    Envelope received;
+    while (popWithTimeout(inbound, received, 500ms)) {
+      if (received.header.topic() == kTopic) {
+        counts[received.payload]++;
+      }
+    }
+    return counts;
+  };
+  const std::map<std::string, int> once{{"from-upstream", 1}, {"from-downstream", 1}};
+  EXPECT_EQ(tally(localInbound), once) << "local-only exact subscription alongside a wildcard";
+  EXPECT_EQ(tally(meshInbound), once) << "mesh-only exact subscription alongside a wildcard";
+
+  local->stop();
+  remote->stop();
+  meshExact->stop();
+  localExact->stop();
 }
 
 // Mesh-only is the mirror image, and worth its own case: a bridge that reacts
