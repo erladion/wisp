@@ -170,6 +170,10 @@ class Broker {
   // stats message itself the broker's biggest recurring cost. The true total
   // travels alongside as ClientInfo::subscription_count.
   static constexpr size_t MaxListedSubscriptions = 64;
+  // How often reports to the inspector tap list the clients. Building the list
+  // stalls routing - ~12 ms for 1000 clients at the cap above - so only a
+  // __SYS_STATS__ subscriber gets it every second.
+  static constexpr std::chrono::seconds TapClientListInterval{5};
 
 public:
   // clientTimeout: silence after which a client is forgotten (its next message
@@ -299,6 +303,9 @@ private:
 
   bool isDuplicate(const std::string& uuid);
 
+  // Whether this report is one that lists the clients.
+  bool isClientListDue(zmq::socket_t& inspectorSocket, std::chrono::steady_clock::time_point now);
+
   void broadcastStats(zmq::socket_t &socket, zmq::socket_t &inspectorSocket);
 
   // `clientId` by value, not by reference: the zombie sweep passes `it->first`,
@@ -363,6 +370,9 @@ private:
   // Stats
   std::chrono::steady_clock::time_point m_startTime;
   std::chrono::steady_clock::time_point m_lastStatsTime;
+  std::chrono::steady_clock::time_point m_lastClientListTime;
+  // Subscriptions held on the inspector tap; none means nobody is attached.
+  int m_tapSubscriptions;
 
   uint64_t m_totalMessages;
   uint64_t m_totalDropped;

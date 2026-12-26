@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <unistd.h>
+
 #include <chrono>
 #include <memory>
 #include <string>
@@ -123,4 +125,58 @@ TEST(StatsTest, DroppedDeliveriesAreCounted) {
   publisher.stop();
   watcher.stop();
   broker->stop();
+}
+
+// Listing every client is the expensive part of a report, so the tap gets it
+// only now and then, while a client that asked for statistics always does.
+TEST(StatsTest, TheClientListIsOnlyBuiltWhenSomeoneReadsIt) {
+  const std::string tapEndpoint = "ipc:///tmp/wisp_stats_" + std::to_string(::getpid()) + ".sock";
+  Broker broker;
+  broker.setInspectorEndpoint(tapEndpoint);
+  broker.start({testBrokerAddress()});
+
+  SafeQueue<Envelope> inbound;
+  ConnectionConfig config;
+  config.address = testBrokerAddress();
+  config.clientId = "stats-listed-client";
+  ZmqWorker client(config, &inbound, nullptr);
+  client.start();
+  ASSERT_TRUE(client.sync(3000ms));
+
+  zmq::context_t context(1);
+  zmq::socket_t tap(context, ZMQ_SUB);
+  tap.set(zmq::sockopt::rcvtimeo, 100);
+  tap.connect(tapEndpoint);
+  tap.set(zmq::sockopt::subscribe, "");
+
+  // Reports seen on the tap that did and did not list the client.
+  const auto watchTap = [&](std::chrono::milliseconds window) {
+    std::pair<int, int> seen{0, 0};
+    const auto deadline = std::chrono::steady_clock::now() + window;
+    Envelope env;
+    while (std::chrono::steady_clock::now() < deadline) {
+      google::protobuf::Any any;
+      broker::SystemStats stats;
+      if (!Wire::recv(tap, env, zmq::recv_flags::none) || env.header.handler_key() != Keys::SYS_STATS || !any.ParseFromString(env.payload) ||
+          !any.UnpackTo(&stats)) {
+        continue;
+      }
+      EXPECT_EQ(stats.clients_count(), 1);
+      (stats.connected_clients_size() == 1 ? seen.first : seen.second)++;
+    }
+    return seen;
+  };
+
+  const auto [listed, omitted] = watchTap(4500ms);
+  EXPECT_EQ(listed, 1) << "a tool that attaches should get the list once, promptly";
+  EXPECT_GE(omitted, 2);
+
+  subscribe(client, config.clientId, std::string(Keys::SYS_STATS));
+  ASSERT_TRUE(client.sync(3000ms));
+  const auto [listedNow, omittedNow] = watchTap(2500ms);
+  EXPECT_GE(listedNow, 1);
+  EXPECT_EQ(omittedNow, 0) << "a subscriber to the statistics was sent a report without the list";
+
+  client.stop();
+  broker.stop();
 }

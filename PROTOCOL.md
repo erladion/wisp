@@ -120,6 +120,11 @@ with `__`. Sent by the client unless noted:
 | `__INTEREST__` | broker → a broker that dialed it: the topics wanted on this side of the link — see Broker meshing |
 | `__UNLINK__` | broker → a broker that dialed it: stop linking to me. Sent when leaving a cluster, so the peer stops at once instead of missing beacons until its timeout |
 
+`SystemStats.connected_clients` is costly to build, so it is filled in only while
+some client subscribes to `__SYS_STATS__`, and otherwise every 5 s for a tool on
+the inspector tap. An empty list with a non-zero `clients_count` means it was
+left out.
+
 Stats are delivered only to clients that subscribed to `__SYS_STATS__`
 *exactly* — wildcard subscribers do not receive them (this keeps per-broker
 stats off the peer mesh). Brokers also never carry interest in the `__KEY__`

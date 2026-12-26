@@ -185,6 +185,7 @@ Broker::Broker(std::chrono::milliseconds clientTimeout)
       m_inspectorEndpoint("ipc:///tmp/broker_inspector.sock"),
       m_seenCurrent(DedupSetCapacity),
       m_seenPrevious(DedupSetCapacity),
+      m_tapSubscriptions(0),
       m_totalMessages(0),
       m_totalDropped(0),
       m_peerDropThrottle(),
@@ -265,8 +266,11 @@ void Broker::run(const std::vector<std::string>& addresses) {
   socket.set(zmq::sockopt::router_mandatory, 1);
   socket.set(zmq::sockopt::maxmsgsize, MAX_MESSAGE_SIZE_BYTES);
 
-  zmq::socket_t inspectorSocket(m_context, ZMQ_PUB);
+  // XPUB is a PUB that also reports who subscribes; see isClientListDue.
+  zmq::socket_t inspectorSocket(m_context, ZMQ_XPUB);
+  m_tapSubscriptions = 0;
   inspectorSocket.set(zmq::sockopt::linger, 0);
+  inspectorSocket.set(zmq::sockopt::maxmsgsize, MAX_MESSAGE_SIZE_BYTES);
   const std::string inspectorConnection = m_inspectorEndpoint;
   if (ipcEndpointIsServed(inspectorConnection)) {
     Logger::Log(Logger::Warning, "Another process is already serving the inspector tap at " + inspectorConnection +
@@ -771,6 +775,30 @@ bool Broker::isDuplicate(const std::string& uuid) {
   return false;
 }
 
+bool Broker::isClientListDue(zmq::socket_t& inspectorSocket, std::chrono::steady_clock::time_point now) {
+  const bool wasAttached = m_tapSubscriptions > 0;
+  zmq::message_t change;
+  while (inspectorSocket.recv(change, zmq::recv_flags::dontwait)) {
+    // One byte, 1 to subscribe or 0 to unsubscribe, then the prefix. Anything
+    // else is data a peer has no business sending here.
+    const int kind = change.size() > 0 ? *change.data<unsigned char>() : -1;
+    if (kind == 1) {
+      m_tapSubscriptions++;
+    } else if (kind == 0 && m_tapSubscriptions > 0) {
+      m_tapSubscriptions--;
+    }
+  }
+
+  bool isDue = m_subscriptions.subscribersOf(Keys::SYS_STATS) != nullptr;
+  if (m_tapSubscriptions > 0 && (!wasAttached || now - m_lastClientListTime >= TapClientListInterval)) {
+    isDue = true;
+  }
+  if (isDue) {
+    m_lastClientListTime = now;
+  }
+  return isDue;
+}
+
 void Broker::broadcastStats(zmq::socket_t& socket, zmq::socket_t& inspectorSocket) {
   const auto now = std::chrono::steady_clock::now();
   auto uptime = std::chrono::duration_cast<std::chrono::seconds>(now - m_startTime).count();
@@ -799,19 +827,21 @@ void Broker::broadcastStats(zmq::socket_t& socket, zmq::socket_t& inspectorSocke
   stats.set_total_dropped(m_totalDropped);
   stats.set_total_rejected_subs(m_rejectedSubscriptions);
 
-  for (const auto& entry : m_clients) {
-    broker::ClientInfo* clientInfo = stats.add_connected_clients();
-    clientInfo->set_id(entry.first);
-    clientInfo->set_dropped_messages(entry.second.droppedMessages);
+  if (isClientListDue(inspectorSocket, now)) {
+    for (const auto& entry : m_clients) {
+      broker::ClientInfo* clientInfo = stats.add_connected_clients();
+      clientInfo->set_id(entry.first);
+      clientInfo->set_dropped_messages(entry.second.droppedMessages);
 
-    if (const auto* topics = m_subscriptions.subscriptionsOf(entry.first)) {
-      clientInfo->set_subscription_count(static_cast<std::uint32_t>(topics->size()));
-      std::size_t listed = 0;
-      for (const auto& subscription : *topics) {
-        if (listed++ >= MaxListedSubscriptions) {
-          break;
+      if (const auto* topics = m_subscriptions.subscriptionsOf(entry.first)) {
+        clientInfo->set_subscription_count(static_cast<std::uint32_t>(topics->size()));
+        std::size_t listed = 0;
+        for (const auto& subscription : *topics) {
+          if (listed++ >= MaxListedSubscriptions) {
+            break;
+          }
+          clientInfo->add_subscriptions(subscription.first);
         }
-        clientInfo->add_subscriptions(subscription.first);
       }
     }
   }
