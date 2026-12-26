@@ -144,7 +144,7 @@ The responder cannot tell the two apart — `replyToSender()` reads the same fie
 
 Payloads are opaque to the broker, but a tool that has to work out what one *is* at runtime — a viewer, a router, a recorder — can: `<wisp/anyframe.h>` reads the `google.protobuf.Any` type name off a payload without knowing the type and without linking protobuf at all. `ConnectionManager::tryUnpack<T>` remains the way to read a payload whose type you know. Wisp's own inspector and `wisp-cli` are built on both.
 
-The C++ library cannot offer that isolation — its API is templated (`sendMessage<T>`, `registerCallback`, `tryUnpack<T>`), so those instantiate in your translation unit and reference protobuf directly. **A C++ consumer therefore compiles against the same Protocol Buffers that built Wisp**; the package resolves it for you via `find_package`, but a mismatched protobuf will not work. Wisp's vendored cppzmq is installed alongside its headers so you compile against the same one it did.
+The C++ client library's headers include neither protobuf nor ZeroMQ, so a program that only sends strings, bytes, or its own types needs the headers of neither. The library itself still links protobuf, though, so unlike with the C ABI your process shares one with it: **if your program uses protobuf too, build it against the same version that built Wisp**. That includes passing protobuf messages to `sendMessage<T>`, `registerCallback`, and `tryUnpack<T>`. The package finds protobuf for you via `find_package`. Embedding a broker with `Wisp::Broker` is different: `broker.h` does include both, and Wisp's vendored cppzmq is installed alongside it so you compile against the same one it did.
 
 ## Configuration
 

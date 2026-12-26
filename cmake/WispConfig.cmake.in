@@ -1,6 +1,6 @@
 @PACKAGE_INIT@
 
-# Package config for the Wisp C++ client library.
+# Package config for Wisp.
 #
 #   find_package(Wisp REQUIRED)
 #   target_link_libraries(myapp PRIVATE Wisp::Core)        # static
@@ -9,13 +9,14 @@
 # Targets:
 #   Wisp::Core        static C++ client library (libwispcore.a)
 #   Wisp::CoreShared  shared C++ client library (libwispcore.so)
+#   Wisp::Broker      static broker library, for running one in-process
+#   Wisp::BrokerShared  the same, shared
 #   Wisp::Polling     header-only frame-loop adapter
 #   Wisp::wisp        the C ABI shared library (libwisp.so), for FFI callers
 #   Wisp::Qt          Qt binding, present only when Wisp was built with Qt
 #
-# The C++ library exposes protobuf types through its headers, so a consumer
-# necessarily compiles against the same Protocol Buffers that built Wisp - it
-# is resolved here rather than left for the caller to discover.
+# Protobuf is resolved here because every C++ target links it, and so has to be
+# the one that built Wisp. Only the broker targets need its headers.
 
 include(CMakeFindDependencyMacro)
 
