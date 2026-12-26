@@ -4,7 +4,9 @@
 #include <zmq.hpp>
 
 #include <algorithm>
+#include <map>
 #include <set>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <atomic>
@@ -18,6 +20,7 @@
 #include "safequeue.h"
 #include "subscriptionregistry.h"
 #include "discovery.h"
+#include "meshinterest.h"
 #include "wireframe.h"
 
 #include "broker.pb.h"
@@ -107,6 +110,18 @@ struct PeerLink {
      not torn down there: removePeer() joins that very thread, and discovery
      will retire the entry when the beacons stop anyway. */
   std::shared_ptr<std::atomic<bool>> active;
+  std::shared_ptr<LinkInbox> inbox;
+  InterestEdge edge;
+  // Not yet told anything; the broker thread does that when it next looks.
+  bool isNew = true;
+};
+
+// A peer that dialed this broker. Its subscriptions live in the registry like
+// any client's; this holds what it is told in return.
+struct InboundLink {
+  InterestEdge edge;
+  // Set when it could not be sent all it should know, or is due a refresh.
+  bool needsSnapshot = true;
 };
 
 namespace Detail {
@@ -138,15 +153,16 @@ class Broker {
   // Power of two > 2*MaxHistorySize, keeping the dedup sets' load factor
   // comfortably below 1/3.
   static constexpr size_t DedupSetCapacity = 32768;
-  /* Topics a link will subscribe to individually before it gives up and takes
-     everything instead.
-
-     A link's subscriptions are state the remote broker retains, bounded there
-     by MAX_SUBSCRIPTIONS_PER_CLIENT; this is the far lower bound at which
-     naming every topic stops being worth it. Past it the link falls back to the
-     wildcard, which is exactly the behaviour every link had before interest
-     existed - so saturation costs efficiency, never correctness. */
+  /* Topics a link names individually before it asks for everything instead.
+     Saturation costs efficiency, never correctness, and ends once the count
+     has halved. */
   static constexpr std::size_t MaxInterestTopics = 1000;
+  // How often topics that are no longer wanted, or only further away, are
+  // passed on. Batched, as every request/reply leaves a topic behind.
+  static constexpr std::chrono::milliseconds InterestSettleInterval{250};
+  // How often inbound links are told everything again, in case a dropped
+  // connection took an update with it.
+  static constexpr std::chrono::seconds InterestRefreshInterval{5};
 
   // Subscriptions listed per client in SystemStats. Every stats broadcast
   // serializes these, once a second, for every connected client - listing a
@@ -219,8 +235,9 @@ private:
   void deliverToSubscribers(zmq::socket_t& socket, const broker::MessageHeader& header, const std::string& headerBytes, zmq::message_t& payload,
                             const std::string& senderId, bool isFromPeer);
 
-  // Forward an already-encoded message to every peer link.
-  void floodPeers(const std::string& headerBytes, zmq::message_t& payload);
+  // Forward an already-encoded message over every dialed link whose far side
+  // wants it. Inbound links are subscribers, served by deliverToSubscribers.
+  void forwardToPeers(const std::string& topic, const std::string& headerBytes, zmq::message_t& payload);
 
   // Record a delivery this client refused, against both the client and the
   // broker-wide total.
@@ -249,30 +266,36 @@ private:
   // Count a refused SUBSCRIBE and report periodically (see LogThrottle).
   void noteRejectedSubscription(const std::string& clientId, const std::string& reason);
 
-  /* Interest bookkeeping, called as a topic gains its first subscriber or loses
-     its last. Each pushes the matching SUBSCRIBE or UNSUBSCRIBE out over every
-     peer link, which is the whole of the propagation: a link is a client on the
-     remote, so what it subscribes to is what the remote will send it.
+  /* Mesh interest: what each link's far side is told is wanted on this side.
 
-     Aggregation across hops needs no extra machinery. A link's subscriptions
-     land in the remote's own registry, so a broker's interest already includes
-     everything its inbound links asked for, and passing that on carries a
-     distant subscriber's interest the length of the mesh one hop at a time. */
-  void noteTopicSubscribed(const std::string& topic);
-  void noteTopicUnsubscribed(const std::string& topic);
+     For any link that is what this broker's own clients want from the mesh plus
+     what every other link asked for, so a distant subscriber's interest crosses
+     the mesh one link at a time, whichever end dialed. See InterestMap for how
+     it is kept from circulating forever. */
 
-  /* Carry a topic's interest to the peers, or withdraw it, when whether anyone
-     here wants it from the mesh has just changed - `wantedBefore` being that
-     answer from before the registry was touched.
+  // How far away the nearest subscriber to `topic` is as seen from a peer,
+  // leaving out what the broker tagged `exceptTag` wants. 0 when nobody wants it.
+  int interestDistance(const std::string& topic, const std::string& exceptTag) const;
 
-     Interest is a property of the topic rather than of any one subscriber, so a
-     subscription appearing, disappearing, or merely narrowing its scope to
-     local-only are all the same question asked the same way. */
-  void noteMeshInterestChange(const std::string& topic, bool wantedBefore);
+  // Pass on a change in who wants `topic`. Only news that brings it closer goes
+  // out at once; the rest waits for settleInterest().
+  void noteInterest(zmq::socket_t& socket, const std::string& topic);
+  void settleInterest(zmq::socket_t& socket);
 
-  // Subscribes `link` to this broker's current interest - the full set, since a
-  // new or reset link starts from nothing.
-  void sendInterestTo(ZmqWorker& link, const std::string& linkId) const;
+  // Bring one link up to date on one topic. False if that was put off.
+  bool updateDialed(PeerLink& peer, const std::string& topic, bool settling);
+  bool updateInbound(zmq::socket_t& socket, const std::string& clientId, InboundLink& link, const std::string& topic, bool settling);
+
+  // Work out everything `edge` should be told, from nothing.
+  void rebuildTold(InterestEdge& edge) const;
+  void tellDialedEverything(PeerLink& peer);
+  void sendSnapshot(zmq::socket_t& socket, const std::string& clientId, InboundLink& link);
+
+  // A link that dialed this broker has (re)started its session.
+  void greetInboundLink(zmq::socket_t& socket, const std::string& clientId);
+
+  // Take in what the dialed links have heard since the last call.
+  void applyLinkNews(zmq::socket_t& socket);
 
   bool isDuplicate(const std::string& uuid);
 
@@ -301,24 +324,11 @@ private:
 
   SubscriptionRegistry m_subscriptions;
 
-  /* What this broker wants from its peers: every topic one of its own
-     subscribers holds, local clients and inbound peer links alike.
+  // Peers that dialed this broker, by client id.
+  std::unordered_map<std::string, InboundLink> m_inboundLinks;
 
-     Guarded, unlike the rest of the routing state: links are created on the
-     discovery thread and re-subscribe from their own worker threads after a
-     remote restart, while this is maintained by the broker thread. Nothing
-     touches it per message - only as a topic appears or disappears entirely.
-     Taken before m_peersMutex wherever both are needed, never the other way. */
-  mutable std::mutex m_interestMutex;
-  std::set<std::string> m_interest;
-  // Set once the interest set outgrows MaxInterestTopics, from which point
-  // links take everything. Never cleared: see MaxInterestTopics.
-  bool m_interestSaturated;
-  /* Set while some client here holds a wildcard subscription, which makes this
-     broker interested in every topic - including ones that exist only across a
-     link. Reversible, unlike saturation: a debugging tool subscribing to "*"
-     must not widen the mesh for good. */
-  bool m_interestWildcard;
+  // Set by other threads when some dialed link has news for the broker thread.
+  std::atomic<bool> m_linkNews;
 
   // Exception: peers can be added/removed by the owning thread (connectToPeer)
   // or the discovery thread while the broker thread floods messages to them,
@@ -327,6 +337,9 @@ private:
   // alongside so the same remote reached under two keys is only linked once.
   std::mutex m_peersMutex;
   std::unordered_map<std::string, PeerLink> m_peers;
+  // Topics whose loss of interest has yet to be passed on. Shares the mutex, as
+  // removing a peer adds to it.
+  std::set<std::string> m_unsettledTopics;
 
   SafeQueue<Envelope> m_peerInboundQueue;
 

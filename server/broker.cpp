@@ -53,18 +53,49 @@ MessageId messageIdFrom(const std::string& uuid) {
   return id;
 }
 
-/* Whether a topic is one a broker should carry its interest in to its peers.
+/* Whether a topic is one a broker carries interest in to its peers.
 
-   The reserved namespace is the brokers' own conversation and is never routed
-   as application traffic, so it has no business in an interest set.
-   __SYS_STATS__ is the one that would bite: it is delivered to exact
-   subscribers only, deliberately keeping per-broker statistics off the mesh,
-   and a link that subscribed to it on a peer's behalf would be what started
-   dragging them across. The wildcard is excluded for the opposite reason - it
-   is not a topic but the absence of a filter, and saturation already expresses
-   that. */
+   Not the reserved namespace, which is never routed as application traffic:
+   interest in __SYS_STATS__ would drag every broker's statistics across the
+   mesh. */
 bool isPropagatableTopic(const std::string& topic) {
-  return !topic.empty() && topic != Keys::WILDCARD_TOPIC && !Keys::isReservedKey(topic);
+  return !topic.empty() && !Keys::isReservedKey(topic);
+}
+
+const std::string LINK_ID_PREFIX = "BrokerLink-";
+constexpr std::size_t BROKER_TAG_LENGTH = 8;
+
+bool isPeerLinkId(const std::string& clientId) {
+  return clientId.rfind(LINK_ID_PREFIX, 0) == 0;
+}
+
+// The part of a broker's id that its links carry in theirs, which is what lets
+// both directions of a pair of links be recognized as the same broker.
+std::string brokerTag(const std::string& brokerId) {
+  return brokerId.substr(0, BROKER_TAG_LENGTH);
+}
+
+std::string tagOfLink(const std::string& linkId) {
+  return linkId.substr(LINK_ID_PREFIX.size(), BROKER_TAG_LENGTH);
+}
+
+int distanceIn(const InterestMap& topics, const std::string& topic) {
+  auto it = topics.find(topic);
+  return it != topics.end() ? it->second : 0;
+}
+
+bool isCloser(int distance, int known) {
+  return distance != 0 && (known == 0 || distance < known);
+}
+
+bool subscribeLink(PeerLink& peer, const std::string& topic, int distance) {
+  Envelope env = Wire::makeControl(Keys::SUBSCRIBE, peer.linkId, topic);
+  env.payload = {static_cast<char>(Origin::Any), static_cast<char>(distance)};
+  return peer.worker->writeControlMessage(std::move(env));
+}
+
+bool unsubscribeLink(PeerLink& peer, const std::string& topic) {
+  return peer.worker->writeControlMessage(Wire::makeControl(Keys::UNSUBSCRIBE, peer.linkId, topic));
 }
 
 // Queue a DISCONNECT through a peer link before stopping it, so the remote
@@ -136,7 +167,7 @@ std::string peerLinkId(const std::string& brokerId, const std::string& key) {
   for (int i = 0; i < 8; ++i) {
     suffix[i] = hexChars[(hash >> (60 - i * 4)) & 0xf];
   }
-  return "BrokerLink-" + brokerId.substr(0, 8) + "-" + suffix;
+  return LINK_ID_PREFIX + brokerTag(brokerId) + "-" + suffix;
 }
 
 }  // namespace Detail
@@ -147,8 +178,7 @@ Broker::Broker(std::chrono::milliseconds clientTimeout)
       m_clientTimeout(clientTimeout),
       m_cleanupInterval(std::min<std::chrono::milliseconds>(std::chrono::seconds(2), clientTimeout / 2)),
       m_brokerId(generateUUID()),
-      m_interestSaturated(false),
-      m_interestWildcard(false),
+      m_linkNews(false),
       m_discoveryEnabled(false),
       m_discoveryPort(BrokerDiscovery::DefaultPort),
       m_inspectorTcpPort(0),
@@ -290,6 +320,8 @@ void Broker::run(const std::vector<std::string>& addresses) {
   }
 
   auto lastCleanup = std::chrono::steady_clock::now();
+  auto lastSettle = lastCleanup;
+  auto lastRefresh = lastCleanup;
   std::deque<Envelope> peerBatch;
 
   // Malformed traffic is counted and reported periodically rather than per
@@ -371,6 +403,9 @@ void Broker::run(const std::vector<std::string>& addresses) {
     // over payloads as strings; wrap each in a zmq message once so the shared
     // fan-out path applies.
     m_peerInboundQueue.drainTo(peerBatch);
+    // After the drain and before the processing: whatever interest came ahead
+    // of these messages is then in place for them.
+    applyLinkNews(socket);
     for (Envelope& peerEnv : peerBatch) {
       zmq::message_t peerPayload(peerEnv.payload.data(), peerEnv.payload.size());
       processMessage(socket, inspectorSocket, peerEnv.header, peerPayload, "PEER", true);
@@ -395,6 +430,17 @@ void Broker::run(const std::vector<std::string>& addresses) {
         }
       }
       lastCleanup = now;
+    }
+
+    if (now - lastRefresh > InterestRefreshInterval) {
+      for (auto& [clientId, link] : m_inboundLinks) {
+        link.needsSnapshot = true;
+      }
+      lastRefresh = now;
+    }
+    if (now - lastSettle > InterestSettleInterval) {
+      settleInterest(socket);
+      lastSettle = now;
     }
 
     // Broadcast stats
@@ -460,7 +506,7 @@ void Broker::processMessage(zmq::socket_t& socket,
   }
 
   deliverToSubscribers(socket, header, headerBytes, payload, senderId, isFromPeer);
-  floodPeers(headerBytes, payload);
+  forwardToPeers(header.topic(), headerBytes, payload);
 }
 
 bool Broker::handleClientMessage(zmq::socket_t& socket, const broker::MessageHeader& header, zmq::message_t& payload, const std::string& senderId) {
@@ -490,6 +536,11 @@ bool Broker::handleClientMessage(zmq::socket_t& socket, const broker::MessageHea
     }
   }
 
+  const bool isLink = isPeerLinkId(senderId);
+  if (isLink && (newClient || key == Keys::CONNECT)) {
+    greetInboundLink(socket, senderId);
+  }
+
   if (key == Keys::CONNECT || key == Keys::HEARTBEAT) {
     // Just keep-alive, already handled by updating 'lastSeen' above
     if (key == Keys::HEARTBEAT) {
@@ -516,20 +567,30 @@ bool Broker::handleClientMessage(zmq::socket_t& socket, const broker::MessageHea
       // The payload carries the subscription's Origin scope; an absent one
       // means both, which is what every client sent before scopes existed.
       const Origin scope = decodeSubscribeScope(payload.data<char>(), payload.size());
-      const bool wantedFromMesh = m_subscriptions.hasMeshSubscriber(header.topic());
-      if (m_subscriptions.subscribe(senderId, header.topic(), scope)) {
+      bool changed = m_subscriptions.subscribe(senderId, header.topic(), scope);
+      if (changed) {
         Logger::Log(Logger::Info, "Client " + senderId + " Subscribed to " + header.topic());
-        noteMeshInterestChange(header.topic(), wantedFromMesh);
+      }
+      if (isLink) {
+        int& distance = m_inboundLinks[senderId].edge.heard[header.topic()];
+        const int reported = Interest::distanceFromSubscribe(payload.data<char>(), payload.size());
+        changed = changed || distance != reported;
+        distance = reported;
+      }
+      if (changed) {
+        noteInterest(socket, header.topic());
       }
     }
     return true;
   }
 
   if (key == Keys::UNSUBSCRIBE) {
-    const bool wantedFromMesh = m_subscriptions.hasMeshSubscriber(header.topic());
     if (m_subscriptions.unsubscribe(senderId, header.topic())) {
       Logger::Log(Logger::Info, "Client " + senderId + " Unsubscribed from " + header.topic());
-      noteMeshInterestChange(header.topic(), wantedFromMesh);
+      if (isLink) {
+        m_inboundLinks[senderId].edge.heard.erase(header.topic());
+      }
+      noteInterest(socket, header.topic());
     }
     return true;
   }
@@ -559,8 +620,7 @@ void Broker::deliverToSubscribers(zmq::socket_t& socket, const broker::MessageHe
                                      const std::string& senderId, bool isFromPeer) {
   const std::vector<Subscriber>* exactSubs = m_subscriptions.subscribersOf(header.topic());
 
-  // A "*" subscription is the wildcard: it receives every topic. Peer links
-  // rely on this (connectToPeer subscribes to "*").
+  // A "*" subscription is the wildcard: it receives every topic.
   static const std::string wildcardTopic{Keys::WILDCARD_TOPIC};
   const std::vector<Subscriber>* wildcardSubs = header.topic() == wildcardTopic ? nullptr : m_subscriptions.subscribersOf(wildcardTopic);
 
@@ -622,22 +682,27 @@ void Broker::deliverToSubscribers(zmq::socket_t& socket, const broker::MessageHe
   }
 }
 
-void Broker::floodPeers(const std::string& headerBytes, zmq::message_t& payload) {
-  std::lock_guard<std::mutex> lock(m_peersMutex);
-  if (m_peers.empty()) {
-    return;
-  }
+void Broker::forwardToPeers(const std::string& topic, const std::string& headerBytes, zmq::message_t& payload) {
+  static const std::string wildcardTopic{Keys::WILDCARD_TOPIC};
 
   // Encoded once and shared by every link: one payload materialization and no
-  // header re-encoding, so an extra peer costs a refcount bump. The bytes are
-  // the same headerBytes the tap and local subscribers used.
-  const Wire::WireMessagePtr fwd = Wire::makeWireMessage(headerBytes, std::string(payload.data<char>(), payload.size()));
-  for (auto& entry : m_peers) {
-    if (!entry.second.active->load(std::memory_order_relaxed)) {
+  // header re-encoding, so an extra peer costs a refcount bump. Not at all when
+  // no link wants the message.
+  Wire::WireMessagePtr fwd;
+
+  std::lock_guard<std::mutex> lock(m_peersMutex);
+  for (auto& [key, peer] : m_peers) {
+    if (!peer.active->load(std::memory_order_relaxed)) {
       continue;  // told to unlink; see PeerLink::active
     }
-    if (!entry.second.worker->writeEncoded(fwd)) {
-      notePeerDrop(entry.first);
+    if (peer.edge.advertises && peer.edge.heard.count(topic) == 0 && peer.edge.heard.count(wildcardTopic) == 0) {
+      continue;
+    }
+    if (!fwd) {
+      fwd = Wire::makeWireMessage(headerBytes, std::string(payload.data<char>(), payload.size()));
+    }
+    if (!peer.worker->writeEncoded(fwd)) {
+      notePeerDrop(key);
     }
   }
 }
@@ -818,7 +883,6 @@ void Broker::addPeer(const std::string& key, const std::string& peerAddress) {
   // skip the peer instead - the broker keeps serving everyone it already has.
   try {
     auto worker = std::make_unique<ZmqWorker>(config, nullptr, nullptr);
-    ZmqWorker* link = worker.get();
 
     // Owned by the callback and used only on the worker thread (worker->start()
     // provides the hand-off barrier zmq requires for socket migration).
@@ -829,26 +893,39 @@ void Broker::addPeer(const std::string& key, const std::string& peerAddress) {
     // `mutable` so the throttle below can be updated; one instance per link, and
     // a link's callback only ever runs on its own worker thread.
     auto active = std::make_shared<std::atomic<bool>>(true);
-    worker->setMessageCallback([this, link, linkId = config.clientId, wakeSocket, active, dropThrottle = LogThrottle()](const Envelope& env) mutable {
-      // The remote broker answers our first message (and any reappearance after
-      // it has timed us out) with a RESET request instead of processing it. The
-      // wildcard subscription must be (re-)sent in response, or the remote will
-      // never route anything to this link.
+    auto inbox = std::make_shared<LinkInbox>();
+    worker->setMessageCallback([this, linkId = config.clientId, wakeSocket, active, inbox, dropThrottle = LogThrottle()](const Envelope& env) mutable {
+      const auto wakeBroker = [&wakeSocket] {
+        zmq::message_t ping;
+        (void)wakeSocket->send(ping, zmq::send_flags::dontwait);
+      };
+
       /* The remote has left the cluster and wants no more traffic. Marked
          rather than torn down: removePeer() joins this very thread, and
          discovery retires the entry once the beacons stop. */
       if (env.header.handler_key() == Keys::UNLINK) {
         if (active->exchange(false)) {
-          Logger::Log(Logger::Info, "Peer link '" + linkId + "' was told to unlink; no longer flooding to it");
+          Logger::Log(Logger::Info, "Peer link '" + linkId + "' was told to unlink; no longer forwarding to it");
         }
         return;
       }
 
+      // Both are left for the broker thread, which owns the interest state.
       if (env.header.handler_key() == Keys::RESET) {
-        // The remote has forgotten this link's subscriptions, so the whole
-        // interest set goes again - not the wildcard, which would quietly widen
-        // the link every time a remote restarted.
-        sendInterestTo(*link, linkId);
+        inbox->noteReset(env.header.sender_id());
+        m_linkNews = true;
+        wakeBroker();
+        return;
+      }
+
+      if (env.header.handler_key() == Keys::INTEREST) {
+        Interest::Kind kind;
+        InterestMap topics;
+        if (Interest::decode(env.payload, kind, topics)) {
+          inbox->noteInterest(env.header.sender_id(), kind, std::move(topics));
+          m_linkNews = true;
+          wakeBroker();
+        }
         return;
       }
 
@@ -873,20 +950,9 @@ void Broker::addPeer(const std::string& key, const std::string& peerAddress) {
       // queue means a wakeup is already pending. A refused send is also fine:
       // the broker isn't polling yet and its poll-timeout drain still delivers.
       if (wasEmpty) {
-        zmq::message_t ping;
-        (void)wakeSocket->send(ping, zmq::send_flags::dontwait);
+        wakeBroker();
       }
     });
-
-    /* Subscribe the link to what this broker actually wants, queued right
-       behind the worker's automatic CONNECT: a fresh session is registered
-       silently by the remote, so the mesh must not depend on a RESET to trigger
-       this. The RESET-driven re-subscribe in the callback above remains the
-       recovery path for a remote broker restart.
-
-       Anything subscribed here after this point rides out on the per-topic
-       updates noteTopicSubscribed() pushes to every link. */
-    sendInterestTo(*worker, config.clientId);
 
     {
       std::lock_guard<std::mutex> lock(m_peersMutex);
@@ -909,8 +975,17 @@ void Broker::addPeer(const std::string& key, const std::string& peerAddress) {
         }
       }
       worker->start();
-      m_peers.emplace(key, PeerLink{peerAddress, config.clientId, std::move(worker), active});
+      PeerLink peer;
+      peer.address = peerAddress;
+      peer.linkId = config.clientId;
+      peer.worker = std::move(worker);
+      peer.active = active;
+      peer.inbox = inbox;
+      m_peers.emplace(key, std::move(peer));
     }
+    // The broker thread subscribes the link: it alone knows what is wanted, so
+    // no subscription can slip between reading that and the link existing.
+    m_linkNews = true;
     Logger::Log(Logger::Info, "Connected to Peer: " + peerAddress);
   } catch (const std::exception& e) {
     Logger::Log(Logger::Error, "Could not open a peer link to " + peerAddress + ": " + e.what() +
@@ -927,9 +1002,12 @@ void Broker::removePeer(const std::string& key) {
       return;
     }
     worker = std::move(it->second.worker);
+    for (const auto& entry : it->second.edge.heard) {
+      m_unsettledTopics.insert(entry.first);
+    }
     m_peers.erase(it);
   }
-  // Join the worker thread outside the lock so the flood loop isn't stalled.
+  // Join the worker thread outside the lock so forwarding isn't stalled.
   disconnectPeerLink(*worker, m_brokerId);
   worker->stop();
   Logger::Log(Logger::Info, "Dropped peer: " + key);
@@ -938,35 +1016,24 @@ void Broker::removePeer(const std::string& key) {
 void Broker::removeClient(std::string clientId, const std::string& reason) {
   Logger::Log(Logger::Info, "Removing Client: " + clientId + " (" + reason + ")");
 
-  /* Copied before the removal: the registry's own view of them is what is about
-     to be destroyed, and any topic this client was the last to want from the
-     mesh leaves this broker's interest with it.
-
-     Only the topics already wanted from the mesh are worth revisiting - a
-     local-only subscription never put the topic in the interest set, so its
-     going cannot take it out. */
-  std::vector<std::string> meshTopics;
+  // Whatever it held may no longer be wanted by anyone.
   if (const std::map<std::string, Origin>* held = m_subscriptions.subscriptionsOf(clientId)) {
+    std::lock_guard<std::mutex> lock(m_peersMutex);
     for (const auto& entry : *held) {
-      if (m_subscriptions.hasMeshSubscriber(entry.first)) {
-        meshTopics.push_back(entry.first);
-      }
+      m_unsettledTopics.insert(entry.first);
     }
   }
 
   m_subscriptions.removeClient(clientId);
+  m_inboundLinks.erase(clientId);
   m_clients.erase(clientId);
-
-  for (const std::string& topic : meshTopics) {
-    noteMeshInterestChange(topic, true);
-  }
 }
 
 void Broker::unlinkInboundPeers(zmq::socket_t& socket) {
   // Collected first: removing a client mutates the very map being walked.
   std::vector<std::string> inboundLinks;
   for (const auto& [clientId, state] : m_clients) {
-    if (clientId.rfind("BrokerLink-", 0) == 0) {
+    if (isPeerLinkId(clientId)) {
       inboundLinks.push_back(clientId);
     }
   }
@@ -983,138 +1050,292 @@ void Broker::unlinkInboundPeers(zmq::socket_t& socket) {
   }
 }
 
-void Broker::noteTopicSubscribed(const std::string& topic) {
-  /* A wildcard subscriber here wants every topic, including ones that exist
-     only on the far side of a link - so this broker's interest becomes
-     everything, and its links have to say so. Unlike saturation this is
-     reversible: the wildcard is withdrawn again when the last such subscriber
-     goes, so one `sub "*"` does not widen the mesh permanently. */
-  if (topic == Keys::WILDCARD_TOPIC) {
-    {
-      std::lock_guard<std::mutex> lock(m_interestMutex);
-      if (m_interestWildcard) {
-        return;
+int Broker::interestDistance(const std::string& topic, const std::string& exceptTag) const {
+  int nearest = 0;
+  const auto consider = [&nearest](int distance) {
+    if (distance <= MAX_INTEREST_DISTANCE && isCloser(distance, nearest)) {
+      nearest = distance;
+    }
+  };
+
+  if (const std::vector<Subscriber>* subscribers = m_subscriptions.subscribersOf(topic)) {
+    for (const Subscriber& subscriber : *subscribers) {
+      if (!scopeAccepts(subscriber.scope, false)) {
+        continue;
       }
-      m_interestWildcard = true;
+      if (!isPeerLinkId(subscriber.clientId)) {
+        return 1;  // a client of this broker; nothing is nearer
+      }
+      auto link = m_inboundLinks.find(subscriber.clientId);
+      if (link != m_inboundLinks.end() && link->second.edge.remoteTag != exceptTag) {
+        consider(std::max(distanceIn(link->second.edge.heard, topic), 1) + 1);
+      }
     }
-    std::lock_guard<std::mutex> lock(m_peersMutex);
-    for (auto& [key, peer] : m_peers) {
-      peer.worker->writeControlMessage(Wire::makeControl(Keys::SUBSCRIBE, peer.linkId, std::string(Keys::WILDCARD_TOPIC)));
-    }
-    return;
   }
 
+  for (const auto& [key, peer] : m_peers) {
+    const int heard = distanceIn(peer.edge.heard, topic);
+    if (heard != 0 && peer.edge.remoteTag != exceptTag) {
+      consider(heard + 1);
+    }
+  }
+  return nearest;
+}
+
+void Broker::noteInterest(zmq::socket_t& socket, const std::string& topic) {
   if (!isPropagatableTopic(topic)) {
     return;
   }
 
-  bool saturatedNow = false;
-  {
-    std::lock_guard<std::mutex> lock(m_interestMutex);
-    if (m_interestSaturated || !m_interest.insert(topic).second) {
-      // Already interested, or the links already take everything - either way
-      // the peers' view is unchanged.
-      return;
-    }
-    if (m_interest.size() > MaxInterestTopics) {
-      m_interestSaturated = true;
-      saturatedNow = true;
-      Logger::Log(Logger::Info, "Interest set passed " + std::to_string(MaxInterestTopics) + " topics; peer links now take everything");
-    }
-  }
-
-  // Outside the interest lock, which is never held while taking this one.
   std::lock_guard<std::mutex> lock(m_peersMutex);
-  const std::string wanted = saturatedNow ? std::string(Keys::WILDCARD_TOPIC) : topic;
+  bool settled = true;
   for (auto& [key, peer] : m_peers) {
-    peer.worker->writeControlMessage(Wire::makeControl(Keys::SUBSCRIBE, peer.linkId, wanted));
+    settled = updateDialed(peer, topic, false) && settled;
+  }
+  for (auto& [clientId, link] : m_inboundLinks) {
+    settled = updateInbound(socket, clientId, link, topic, false) && settled;
+  }
+  if (!settled) {
+    m_unsettledTopics.insert(topic);
   }
 }
 
-void Broker::noteMeshInterestChange(const std::string& topic, bool wantedBefore) {
-  const bool wantedNow = m_subscriptions.hasMeshSubscriber(topic);
-  if (wantedNow == wantedBefore) {
-    return;
-  }
-  if (wantedNow) {
-    noteTopicSubscribed(topic);
-  } else {
-    noteTopicUnsubscribed(topic);
-  }
-}
-
-void Broker::noteTopicUnsubscribed(const std::string& topic) {
-  // The last wildcard subscriber leaving narrows this broker back to its
-  // specific interest, which the links have to be told in full: they have been
-  // holding "*" and know nothing of the individual topics.
-  if (topic == Keys::WILDCARD_TOPIC) {
-    std::vector<std::string> topics;
-    bool stillWide = false;
-    {
-      std::lock_guard<std::mutex> lock(m_interestMutex);
-      if (!m_interestWildcard) {
-        return;
-      }
-      m_interestWildcard = false;
-      stillWide = m_interestSaturated;
-      topics.assign(m_interest.begin(), m_interest.end());
-    }
-    if (stillWide) {
-      return;  // saturated anyway, so the links keep the wildcard
-    }
-
-    // Snapshotted above rather than read here: m_interestMutex is never taken
-    // while holding m_peersMutex.
-    std::lock_guard<std::mutex> lock(m_peersMutex);
-    for (auto& [key, peer] : m_peers) {
-      peer.worker->writeControlMessage(Wire::makeControl(Keys::UNSUBSCRIBE, peer.linkId, std::string(Keys::WILDCARD_TOPIC)));
-      for (const std::string& wanted : topics) {
-        peer.worker->writeControlMessage(Wire::makeControl(Keys::SUBSCRIBE, peer.linkId, wanted));
-      }
-    }
-    return;
-  }
-
-  if (!isPropagatableTopic(topic)) {
-    return;
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(m_interestMutex);
-    // A saturated broker's links hold the wildcard, so there is no per-topic
-    // subscription out there to withdraw.
-    if (m_interestSaturated || m_interest.erase(topic) == 0) {
-      return;
-    }
-  }
-
+void Broker::settleInterest(zmq::socket_t& socket) {
   std::lock_guard<std::mutex> lock(m_peersMutex);
-  for (auto& [key, peer] : m_peers) {
-    peer.worker->writeControlMessage(Wire::makeControl(Keys::UNSUBSCRIBE, peer.linkId, topic));
-  }
-}
 
-void Broker::sendInterestTo(ZmqWorker& link, const std::string& linkId) const {
-  std::vector<std::string> topics;
-  bool saturated = false;
-  {
-    std::lock_guard<std::mutex> lock(m_interestMutex);
-    saturated = m_interestSaturated || m_interestWildcard;
-    if (!saturated) {
-      topics.assign(m_interest.begin(), m_interest.end());
-    }
-  }
-
-  if (saturated) {
-    link.writeControlMessage(Wire::makeControl(Keys::SUBSCRIBE, linkId, std::string(Keys::WILDCARD_TOPIC)));
-    return;
-  }
-
-  // An empty set subscribes to nothing, which is the correct request from a
-  // broker whose subscribers want nothing: the link stays open and silent until
-  // someone here does.
+  std::set<std::string> topics;
+  topics.swap(m_unsettledTopics);
   for (const std::string& topic : topics) {
-    link.writeControlMessage(Wire::makeControl(Keys::SUBSCRIBE, linkId, topic));
+    if (!isPropagatableTopic(topic)) {
+      continue;
+    }
+    bool settled = true;
+    for (auto& [key, peer] : m_peers) {
+      settled = updateDialed(peer, topic, true) && settled;
+    }
+    for (auto& [clientId, link] : m_inboundLinks) {
+      settled = updateInbound(socket, clientId, link, topic, true) && settled;
+    }
+    if (!settled) {
+      m_unsettledTopics.insert(topic);
+    }
+  }
+
+  for (auto& [key, peer] : m_peers) {
+    if (peer.edge.saturated && peer.edge.told.size() <= MaxInterestTopics / 2) {
+      tellDialedEverything(peer);
+    }
+  }
+  for (auto& [clientId, link] : m_inboundLinks) {
+    if (link.needsSnapshot) {
+      sendSnapshot(socket, clientId, link);
+    }
+  }
+}
+
+bool Broker::updateDialed(PeerLink& peer, const std::string& topic, bool settling) {
+  if (peer.isNew) {
+    return true;  // about to be told everything
+  }
+
+  InterestEdge& edge = peer.edge;
+  const int distance = interestDistance(topic, edge.remoteTag);
+  const int known = distanceIn(edge.told, topic);
+  if (distance == known) {
+    return true;
+  }
+  if (!settling && !isCloser(distance, known)) {
+    return false;
+  }
+
+  const bool isWildcard = topic == Keys::WILDCARD_TOPIC;
+  if (distance == 0) {
+    // While saturated the link needs its wildcard whoever else wanted one.
+    if (!(isWildcard && edge.saturated) && !unsubscribeLink(peer, topic)) {
+      return false;
+    }
+    edge.told.erase(topic);
+    return true;
+  }
+
+  if (!edge.saturated && !subscribeLink(peer, topic, distance)) {
+    return false;
+  }
+  edge.told[topic] = distance;
+  if (!edge.saturated && edge.told.size() > MaxInterestTopics) {
+    Logger::Log(Logger::Info, "Peer link to " + peer.address + " passed " + std::to_string(MaxInterestTopics) + " topics; it now takes everything");
+    edge.saturated = subscribeLink(peer, Keys::WILDCARD_TOPIC, 1);
+  }
+  return true;
+}
+
+bool Broker::updateInbound(zmq::socket_t& socket, const std::string& clientId, InboundLink& link, const std::string& topic, bool settling) {
+  InterestEdge& edge = link.edge;
+  const int distance = interestDistance(topic, edge.remoteTag);
+  const int known = distanceIn(edge.told, topic);
+  if (distance == known) {
+    return true;
+  }
+
+  if (isCloser(distance, known)) {
+    edge.told[topic] = distance;
+    // Past the limit, or with a snapshot already owed, that says it instead.
+    if (edge.saturated || link.needsSnapshot) {
+      return true;
+    }
+    if (edge.told.size() > MaxInterestTopics) {
+      sendSnapshot(socket, clientId, link);
+      return true;
+    }
+    const std::string header = Wire::encodeHeader(Wire::makeControlHeader(Keys::INTEREST, m_brokerId));
+    link.needsSnapshot = !Wire::sendTo(socket, clientId, header, Interest::encode(Interest::Kind::Addition, {{topic, distance}}));
+    return true;
+  }
+
+  if (!settling) {
+    return false;
+  }
+  if (distance == 0) {
+    edge.told.erase(topic);
+  } else {
+    edge.told[topic] = distance;
+  }
+  link.needsSnapshot = true;
+  return true;
+}
+
+void Broker::rebuildTold(InterestEdge& edge) const {
+  edge.told.clear();
+  const auto add = [&](const std::string& topic) {
+    if (!isPropagatableTopic(topic)) {
+      return;
+    }
+    const int distance = interestDistance(topic, edge.remoteTag);
+    if (distance != 0) {
+      edge.told[topic] = distance;
+    }
+  };
+
+  m_subscriptions.forEachTopic(add);
+  for (const auto& [key, peer] : m_peers) {
+    for (const auto& entry : peer.edge.heard) {
+      add(entry.first);
+    }
+  }
+}
+
+void Broker::tellDialedEverything(PeerLink& peer) {
+  InterestEdge& edge = peer.edge;
+  const bool wasSaturated = edge.saturated;
+  edge.saturated = edge.told.size() > MaxInterestTopics;
+  if (edge.saturated) {
+    (void)subscribeLink(peer, Keys::WILDCARD_TOPIC, 1);
+    return;
+  }
+
+  for (const auto& [topic, distance] : edge.told) {
+    (void)subscribeLink(peer, topic, distance);
+  }
+  // Last, so there is no moment at which a wanted topic is not covered.
+  if (wasSaturated && edge.told.count(Keys::WILDCARD_TOPIC) == 0) {
+    (void)unsubscribeLink(peer, Keys::WILDCARD_TOPIC);
+  }
+}
+
+void Broker::sendSnapshot(zmq::socket_t& socket, const std::string& clientId, InboundLink& link) {
+  // The lower bar for leaving saturation keeps a count near the limit from
+  // flapping between the two.
+  const std::size_t limit = link.edge.saturated ? MaxInterestTopics / 2 : MaxInterestTopics;
+  link.edge.saturated = link.edge.told.size() > limit;
+
+  const InterestMap everything{{Keys::WILDCARD_TOPIC, 1}};
+  const std::string payload = Interest::encode(Interest::Kind::Snapshot, link.edge.saturated ? everything : link.edge.told);
+  const std::string header = Wire::encodeHeader(Wire::makeControlHeader(Keys::INTEREST, m_brokerId));
+  link.needsSnapshot = !Wire::sendTo(socket, clientId, header, payload);
+}
+
+void Broker::greetInboundLink(zmq::socket_t& socket, const std::string& clientId) {
+  std::lock_guard<std::mutex> lock(m_peersMutex);
+  InboundLink& link = m_inboundLinks[clientId];
+  link.edge.remoteTag = tagOfLink(clientId);
+  rebuildTold(link.edge);
+  sendSnapshot(socket, clientId, link);
+}
+
+void Broker::applyLinkNews(zmq::socket_t& socket) {
+  if (!m_linkNews.exchange(false)) {
+    return;
+  }
+
+  std::set<std::string> changed;
+  {
+    std::lock_guard<std::mutex> lock(m_peersMutex);
+    for (auto& [key, peer] : m_peers) {
+      InterestEdge& edge = peer.edge;
+      bool reset = false;
+      bool snapshot = false;
+      InterestMap heard;
+      std::string remoteId;
+      {
+        std::lock_guard<std::mutex> inboxLock(peer.inbox->mutex);
+        std::swap(reset, peer.inbox->reset);
+        std::swap(snapshot, peer.inbox->snapshot);
+        heard.swap(peer.inbox->heard);
+        remoteId = peer.inbox->remoteId;
+      }
+
+      const std::string tag = brokerTag(remoteId);
+      if (tag != edge.remoteTag) {
+        // Some of what it was told may turn out to be its own interest.
+        edge.remoteTag = tag;
+        for (const auto& entry : edge.told) {
+          m_unsettledTopics.insert(entry.first);
+        }
+      }
+
+      if (reset || snapshot) {
+        for (const auto& [topic, distance] : edge.heard) {
+          if (distanceIn(heard, topic) != distance) {
+            changed.insert(topic);
+          }
+        }
+      }
+      for (const auto& [topic, distance] : heard) {
+        if (distanceIn(edge.heard, topic) != distance) {
+          changed.insert(topic);
+        }
+      }
+
+      if (reset || snapshot) {
+        edge.heard = std::move(heard);
+        edge.advertises = snapshot;
+      } else {
+        for (const auto& [topic, distance] : heard) {
+          if (edge.heard.size() < MAX_HEARD_TOPICS || edge.heard.count(topic) > 0) {
+            edge.heard[topic] = distance;
+          }
+        }
+      }
+
+      if (reset) {
+        // The session is gone and its subscriptions with it.
+        edge.saturated = false;
+        peer.isNew = true;
+      }
+    }
+
+    // Only once every link's news is in, so each is told the whole of it.
+    for (auto& [key, peer] : m_peers) {
+      if (peer.isNew) {
+        peer.isNew = false;
+        rebuildTold(peer.edge);
+        tellDialedEverything(peer);
+      }
+    }
+  }
+
+  for (const std::string& topic : changed) {
+    noteInterest(socket, topic);
   }
 }
 

@@ -117,14 +117,13 @@ with `__`. Sent by the client unless noted:
 | `__UNSUBSCRIBE__` | remove one subscription |
 | `__SET_CLUSTER__` | payload = new discovery cluster name (1–64 bytes, no `\|`); handled by the receiving broker only |
 | `__SYS_STATS__` | broker → subscribers, every 1 s: payload is an Any-packed `broker.SystemStats` |
+| `__INTEREST__` | broker → a broker that dialed it: the topics wanted on this side of the link — see Broker meshing |
 | `__UNLINK__` | broker → a broker that dialed it: stop linking to me. Sent when leaving a cluster, so the peer stops at once instead of missing beacons until its timeout |
 
 Stats are delivered only to clients that subscribed to `__SYS_STATS__`
 *exactly* — wildcard subscribers do not receive them (this keeps per-broker
-stats off the peer mesh). A peer link no longer holds only the wildcard, so
-that alone no longer settles it: brokers also never carry interest in the
-`__KEY__` namespace across a link (see Broker meshing), which is what still
-keeps each broker's statistics to its own clients.
+stats off the peer mesh). Brokers also never carry interest in the `__KEY__`
+namespace across a link (see Broker meshing).
 
 ## Subscription limits
 
@@ -191,36 +190,46 @@ involved beyond normal routing.
 ## Broker meshing
 
 Brokers link to each other over the same DEALER/ROUTER protocol: a peer link is
-a client whose identity starts with `BrokerLink-`. Each broker floods every
-routed message to all of its peer links.
+a client whose identity is `BrokerLink-`, the first 8 characters of its broker's
+id, `-`, and a suffix. One link carries traffic both ways, whichever broker
+dialed it.
 
-**Interest.** A link subscribes to the topics its own broker's subscribers
-hold, rather than to the wildcard — so a broker receives from its peers only
-what someone on its side of the mesh actually wants. This needs no mechanism of
-its own: a link *is* a client, so what it subscribes to is what the remote will
-send it, and the ordinary `__SUBSCRIBE__`/`__UNSUBSCRIBE__` keys carry it. A
-broker sends one as a topic gains its first subscriber wanting mesh traffic or
-loses its last — which a subscription merely *narrowing* its scope to local can
-do just as an unsubscribe can (see Subscription scope).
+**Interest.** Each end of a link tells the other which topics are wanted on its
+side, and is sent only those. What a broker tells a peer covers its own clients'
+subscriptions that accept mesh traffic (see Subscription scope) plus whatever its
+*other* links asked for, so interest crosses the mesh one link at a time. What a
+broker asked for is never told back to it: both ends compare the 8-character
+broker id prefix, so that holds even when two brokers have dialed each other.
 
-Interest aggregates across hops for free. A link's subscriptions land in the
-remote's own registry, so a broker's interest already includes everything its
-inbound links asked for, and passing that on carries a distant subscriber's
-interest the length of the mesh one hop at a time.
+- **The dialing end** uses ordinary `__SUBSCRIBE__` and `__UNSUBSCRIBE__`: a
+  link is a client, so what it subscribes to is what it is sent. Its payload is
+  the scope byte followed by a **distance** byte.
+- **The dialed end** sends `__INTEREST__`. Its payload is one kind byte, then
+  entries of a distance byte, a big-endian 16-bit topic length, and the topic.
+  Kind `S` is a snapshot: whatever it does not list is not wanted. Kind `A` adds
+  to what was sent before. A snapshot is sent when a link starts its session,
+  when topics stop being wanted, and every 5 s in case one was lost.
 
-Two topics are never propagated: the `__KEY__` namespace (which is not routed
-as application traffic, and would otherwise pull each broker's `__SYS_STATS__`
-across the mesh) and the wildcard itself. Past a bounded number of topics
-(1000 in the stock build) a link falls back to subscribing `"*"`, which is
-what every link did before interest existed — so saturation costs efficiency,
-never correctness.
+**Distance** is the number of links to the nearest subscriber: 1 for a client of
+the broker sending it, otherwise one more than it was told. Meshes have loops, so
+brokers can keep hearing from each other that a topic is wanted after its last
+subscriber left; each pass raises the distance, and past **16** the topic is
+dropped. The same limit means interest reaches at most 16 links. A topic becoming
+wanted, or closer, is passed on at once; anything else is batched every 250 ms.
+A topic nobody wants is therefore forgotten within a few seconds.
 
-A broker that predates this still subscribes its links to `"*"` and receives
-everything, and one that never advertises interest is served everything by its
-peers, so a mixed mesh keeps working. Only the reduction waits for both ends to
-upgrade.
+The `__KEY__` namespace is never propagated: it is not routed as application
+traffic, and would pull each broker's `__SYS_STATS__` across the mesh. Past a
+bounded number of topics (1000 in the stock build) a link asks for `"*"` instead
+until the number has halved, so saturation costs efficiency, never correctness.
 
-Flooding is best-effort, like every other delivery: a link that falls behind —
+**Mixed versions.** A dialed broker that never sends `__INTEREST__` predates it
+and is sent every message. Nor can its peers learn what it wants, so topics
+wanted only there are not requested from further away on its behalf: a broker
+that dials several such peers does not connect them to each other. A link whose
+`__SUBSCRIBE__` has no distance byte counts as distance 1.
+
+Forwarding is best-effort, like every other delivery: a link that falls behind —
 or one that is down, and so never drains at all — has further messages dropped
 rather than being allowed to slow the broker down. Those drops are counted in
 `SystemStats.total_dropped`.
@@ -230,9 +239,10 @@ Loop protection: the stamped `message_uuid` is remembered by each broker
 each broker once regardless of mesh shape.
 
 Control keys are never relayed across the mesh as application traffic: a broker
-does not flood `__`-prefixed keys to its peers, and a control key it receives
+does not forward `__`-prefixed keys to its peers, and a control key it receives
 *back* over a link it dialed is dropped rather than re-routed — except
-`__RESET__`, which prompts it to re-send its wildcard subscription. The two ends
+`__RESET__`, which prompts it to re-send its subscriptions, `__INTEREST__`, and
+`__UNLINK__`. The two ends
 of a link are not symmetric, though. Only the dialing broker sees its peer
 through this "arrived over a link I dialed" path; the broker on the *dialed* end
 has no such link object — its peer connected as an ordinary DEALER client, so it

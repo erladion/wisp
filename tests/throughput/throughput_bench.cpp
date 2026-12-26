@@ -79,7 +79,7 @@ constexpr std::size_t kPhaseByteOffset = sizeof(int64_t);
 struct BenchConfig {
   int publisherCount = 2;
   int subscriberCount = 2;
-  // Peer brokers linked to the bench broker. The broker floods every routed
+  // Peer brokers linked to the bench broker. The broker forwards every routed
   // message to each of them, so this is what exercises the mesh fan-out path -
   // with the default 0 that code never runs.
   int peerCount = 0;
@@ -97,7 +97,7 @@ void printUsage() {
             << "  --publishers N      number of publisher clients   (default 2)\n"
             << "  --subscribers N     number of subscriber clients  (default 2)\n"
             << "  --peers N           peer brokers linked to the bench broker (default 0).\n"
-            << "                      Every routed message is flooded to each one, so this\n"
+            << "                      Every routed message is forwarded to each, so this\n"
             << "                      is what measures the mesh fan-out path; at 0 that code\n"
             << "                      never executes\n"
             << "  --payload-bytes N   payload size(s) in bytes (default 256, min " << kMinPayloadBytes << ");\n"
@@ -457,10 +457,11 @@ RunSummary runOnce(const BenchConfig& config, int payloadBytes) {
   std::this_thread::sleep_for(100ms);
 
   // Peer brokers, each linked from the bench broker so every routed message is
-  // flooded to all of them. They have no clients of their own: the point is
-  // the cost the fan-out imposes on the bench broker's thread, not what the
-  // far side does with the traffic.
+  // forwarded to all of them. Each has one subscriber, since a link carries only
+  // what its far side wants, and that subscriber discards what it gets: the
+  // point is the cost the fan-out imposes on the bench broker's thread.
   std::vector<std::unique_ptr<Broker>> peers;
+  std::vector<std::unique_ptr<ZmqWorker>> peerSubscribers;
   for (int i = 0; i < config.peerCount; ++i) {
     auto peer = std::make_unique<Broker>();
     peer->setInspectorEndpoint(kBenchTapPrefix + "peer" + std::to_string(i) + ".sock");
@@ -472,9 +473,16 @@ RunSummary runOnce(const BenchConfig& config, int payloadBytes) {
     for (int i = 0; i < config.peerCount; ++i) {
       broker.connectToPeer("tcp://127.0.0.1:" + std::to_string(kBenchPeerBasePort + i));
     }
-    // Each link handshakes (CONNECT -> RESET -> wildcard SUBSCRIBE) before it
-    // carries traffic. The bench broker floods every link regardless of how
-    // far along that is, so this only keeps the measured run realistic.
+    for (int i = 0; i < config.peerCount; ++i) {
+      ConnectionConfig cfg;
+      cfg.address = "tcp://127.0.0.1:" + std::to_string(kBenchPeerBasePort + i);
+      cfg.clientId = "bench-peer-subscriber-" + std::to_string(i);
+      auto worker = std::make_unique<ZmqWorker>(cfg, nullptr, nullptr);
+      worker->start();
+      subscribe(*worker, cfg.clientId, kTopic);
+      peerSubscribers.push_back(std::move(worker));
+    }
+    // Links come up and the subscriptions cross them.
     std::cout << "Linking " << config.peerCount << " peer broker(s)...\n";
     std::this_thread::sleep_for(1500ms);
   }
@@ -574,6 +582,9 @@ RunSummary runOnce(const BenchConfig& config, int payloadBytes) {
     w->stop();
   }
   broker.stop();
+  for (auto& worker : peerSubscribers) {
+    worker->stop();
+  }
   for (auto& peer : peers) {
     peer->stop();
   }

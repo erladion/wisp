@@ -3,6 +3,7 @@
 # shelling out to the wisp-broker binary.
 set(WISP_BROKER_PUBLIC_HEADERS
     discovery.h
+    meshinterest.h
     subscriptionregistry.h
     broker.h
 )

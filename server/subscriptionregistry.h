@@ -79,11 +79,14 @@ public:
     return it != m_clientTopics.end() ? &it->second : nullptr;
   }
 
-  /* Whether anyone here wants this topic from across a peer link - which is
-     what makes the broker carry interest in it into the mesh. Scanned rather
-     than counted: it is asked only as a subscription appears or disappears,
-     never per message, and a count is one more thing to keep in step with the
-     two maps. */
+  template <typename Visitor>
+  void forEachTopic(Visitor&& visit) const {
+    for (const auto& entry : m_topicSubscribers) {
+      visit(entry.first);
+    }
+  }
+
+  // Whether anyone here wants this topic from across a peer link.
   bool hasMeshSubscriber(const std::string& topic) const {
     const std::vector<Subscriber>* subscribers = subscribersOf(topic);
     if (!subscribers) {

@@ -252,8 +252,10 @@ ScenarioResult runScenario(const ScenarioConfig& config) {
 
   // A chain: each broker dials the next. Every pair is then reachable, but only
   // multi-hop, so a break anywhere is observable at the ends.
+  // As a hub, the leaves dial nobody and depend on the hub to connect them.
+  const auto dialerOf = [&config](int link) { return config.hub ? 0 : link; };
   for (int i = 0; i + 1 < config.brokers; ++i) {
-    brokers[i]->dial(brokers[i + 1]->endpoint());
+    brokers[static_cast<std::size_t>(dialerOf(i))]->dial(brokers[static_cast<std::size_t>(i) + 1]->endpoint());
   }
 
   std::vector<std::string> topics;
@@ -286,8 +288,8 @@ ScenarioResult runScenario(const ScenarioConfig& config) {
       std::this_thread::sleep_for(200ms);
       brokers[static_cast<std::size_t>(target)]->start();
     } else if (kind == 1 && target + 1 < config.brokers) {
-      result.faultLog.push_back("drop link " + std::to_string(target) + "->" + std::to_string(target + 1));
-      brokers[static_cast<std::size_t>(target)]->dropLink(brokers[static_cast<std::size_t>(target) + 1]->endpoint());
+      result.faultLog.push_back("drop link " + std::to_string(dialerOf(target)) + "->" + std::to_string(target + 1));
+      brokers[static_cast<std::size_t>(dialerOf(target))]->dropLink(brokers[static_cast<std::size_t>(target) + 1]->endpoint());
     } else {
       const int victim = static_cast<int>(rng() % static_cast<std::uint64_t>(clients.size()));
       result.faultLog.push_back("restart client " + std::to_string(victim));

@@ -459,9 +459,9 @@ void ZmqWorker::runLoop() {
     }
 
     /* Pre-encoded data (peer links). Gated on control the same way, but without
-       a backlog of its own: a peer link sends its one wildcard __SUBSCRIBE__ at
-       link setup and floods thereafter, so the narrow window this leaves can
-       only cost a flooded message at that instant - which peer delivery already
+       a backlog of its own: a peer link subscribes only as interest changes, so
+       the narrow window this leaves can only cost a forwarded message at that
+       instant - which peer delivery already
        treats as droppable, unlike a client's request losing its reply. */
     if (isOnline && controlBacklog.empty() && m_controlQueue.empty() && m_hasEncoded.load(std::memory_order_relaxed) &&
         m_encodedQueue.drainTo(encodedBatch) > 0) {

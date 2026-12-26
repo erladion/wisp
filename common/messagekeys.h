@@ -52,13 +52,17 @@ inline const std::string SYS_STATS = "__SYS_STATS__";
 // timeout.
 inline const std::string UNLINK = "__UNLINK__";
 
+// Broker -> a broker that dialed it: the topics wanted on this side of the
+// link. The dialing end says the same with SUBSCRIBE (see PROTOCOL.md).
+inline const std::string INTEREST = "__INTEREST__";
+
 // Runtime cluster swap: the payload carries the new cluster name as raw bytes
 // (a header-only control message can't be sent through the plain client APIs,
 // whose topic always mirrors the handler key). Handled by the local broker
 // only, never forwarded.
 inline const std::string SET_CLUSTER = "__SET_CLUSTER__";
 
-// Subscribing to this topic delivers every topic. Peer links are built on it.
+// Subscribing to this topic delivers every topic.
 inline const std::string WILDCARD_TOPIC = "*";
 
 // The double-underscore handler-key namespace is reserved for the protocol:

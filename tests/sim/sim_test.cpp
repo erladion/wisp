@@ -80,3 +80,20 @@ TEST(SimulationTest, NoDuplicatesUnderChurn) {
   EXPECT_EQ(result.duplicates, 0) << describe(result, config);
   EXPECT_TRUE(result.passed) << describe(result, config);
 }
+
+// Leaves that dialed nobody reach each other only through what the hub learns
+// from them, which has to survive the same faults.
+TEST(SimulationTest, HubMeshConvergesAfterFaults) {
+  const std::uint16_t basePorts[] = {26160, 26170};
+  const std::uint64_t seeds[] = {5, 23};
+
+  for (int i = 0; i < 2; ++i) {
+    ScenarioConfig config = baseConfig(seeds[i], basePorts[i]);
+    config.hub = true;
+    config.brokers = 4;
+    config.faults = 3;
+
+    const ScenarioResult result = runScenario(config);
+    EXPECT_TRUE(result.passed) << describe(result, config);
+  }
+}

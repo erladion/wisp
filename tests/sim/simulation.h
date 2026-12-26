@@ -36,6 +36,8 @@ namespace WispSim {
 struct ScenarioConfig {
   std::uint64_t seed = 1;
   int brokers = 3;
+  // The first broker dials all the others, instead of each dialing the next.
+  bool hub = false;
   int clientsPerBroker = 2;
   int topics = 2;
   // Messages published per topic, after the mesh has healed.
