@@ -89,6 +89,8 @@ enum class ProtocolType { Zmq };
 
 struct ConnectionConfig {
   std::string address;
+  // Must be unique: a broker ignores a second client using an id that is already
+  // connected. ConnectionManager generates one when it is empty.
   std::string clientId;
   ProtocolType protocol = ProtocolType::Zmq;
 

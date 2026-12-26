@@ -3,12 +3,15 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include <google/protobuf/any.pb.h>
 
 #include "broker.pb.h"
+#include "connectionapi.h"
 #include "connectionmanager.h"
+#include "logger.h"
 #include "messagekeys.h"
 #include "safequeue.h"
 #include "wireframe.h"
@@ -107,4 +110,48 @@ TEST_F(ClientIdCorrectionTest, OverlongClientIdIsTruncated) {
 
   EXPECT_TRUE(waitForClientId([&](const std::string& id) { return id.size() == 255 && id == longId.substr(0, 255); }))
       << "a clientId over 255 bytes should have been truncated to 255";
+}
+
+// A shared default would leave every C client but the first unable to connect.
+TEST_F(ClientIdCorrectionTest, TheCApiGeneratesAnIdWhenNoneIsGiven) {
+  Connection_Config config = CONNECTION_CONFIG_DEFAULT;
+  config.address = kBrokerAddress.c_str();
+  ASSERT_EQ(initConnection(&config), SUCCESS);
+  EXPECT_TRUE(waitForClientId([](const std::string& id) { return id.rfind("wisp-", 0) == 0; }));
+}
+
+// ZeroMQ ignores the second of two clients sharing an id without telling
+// either, so the log is the only place it can find out why.
+TEST_F(ClientIdCorrectionTest, ADuplicateIdIsHintedAt) {
+  std::mutex mutex;
+  std::string hint;
+  Logger::setMinLevel(Logger::Warning);
+  Logger::setHandler([&](Logger::Level, const std::string& message) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (message.find("same client id") != std::string::npos) {
+      hint = message;
+    }
+  });
+
+  ConnectionConfig config;
+  config.address = kBrokerAddress;
+  config.clientId = "taken-id";
+  ZmqWorker first(config, nullptr, nullptr);
+  first.start();
+  ASSERT_TRUE(first.sync(3000ms));
+  ZmqWorker second(config, nullptr, nullptr);
+  second.start();
+
+  const bool hinted = TestSupport::waitFor(
+      [&] {
+        std::lock_guard<std::mutex> lock(mutex);
+        return !hint.empty();
+      },
+      8s);
+  second.stop();
+  first.stop();
+  Logger::setHandler(Logger::Handler());
+
+  ASSERT_TRUE(hinted);
+  EXPECT_NE(hint.find("taken-id"), std::string::npos);
 }

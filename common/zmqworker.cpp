@@ -40,6 +40,10 @@ constexpr std::size_t DATA_BACKLOG_LIMIT = 5000;
 // ride out a brief burst.
 constexpr std::chrono::milliseconds QUEUE_WAIT{100};
 
+// How long a new connection goes unanswered before the log says what may be
+// wrong. Past the default heartbeat, so a broker has had two chances to answer.
+constexpr std::chrono::seconds NO_ANSWER_HINT_DELAY{5};
+
 // Lets one send loop serve both the envelope queues and the pre-encoded one.
 const Envelope& deref(const Envelope& env) {
   return env;
@@ -276,6 +280,8 @@ void ZmqWorker::runLoop() {
   auto lastHeartbeat = std::chrono::steady_clock::now() - heartbeatInterval;
   bool isOnline = false;
   auto lastRxTime = std::chrono::steady_clock::now();
+  // Only until the first answer; losing a broker later is reported as that.
+  bool awaitingFirstAnswer = true;
 
   if (m_statusCallback) {
     m_statusCallback(isOnline);
@@ -364,6 +370,7 @@ void ZmqWorker::runLoop() {
 
         if (!isOnline) {
           isOnline = true;
+          awaitingFirstAnswer = false;
           if (m_statusCallback) {
             m_statusCallback(isOnline);
           }
@@ -495,6 +502,15 @@ void ZmqWorker::runLoop() {
     if (now - lastHeartbeat > heartbeatInterval) {
       sendHeartbeat(socket);
       lastHeartbeat = now;
+    }
+
+    /* ZeroMQ reports neither of these: a connect succeeds with nobody there, and
+       a ROUTER silently ignores a second peer with an id it already has. */
+    if (awaitingFirstAnswer && now - lastRxTime > NO_ANSWER_HINT_DELAY) {
+      awaitingFirstAnswer = false;
+      Logger::Log(Logger::Warning, "Client '" + m_config.clientId + "' has had no answer from " + m_config.address +
+                                       " - either no broker is reachable there, or another client is already connected with the same client id. "
+                                       "Still trying.");
     }
 
     if (isOnline && (now - lastRxTime > serverTimeout)) {

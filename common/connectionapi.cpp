@@ -60,7 +60,9 @@ int initConnection(const Connection_Config* config) {
   return guard([&] {
     ConnectionConfig cfg;
     cfg.address = config->address;
-    cfg.clientId = config->client_id ? config->client_id : "DefaultClientName";
+    // Empty makes ConnectionManager generate one. A fixed default would be shared
+    // by every client that left it out, and a broker serves an id only once.
+    cfg.clientId = config->client_id ? config->client_id : "";
     cfg.protocol = ProtocolType::Zmq;
     cfg.keepAliveTime = config->keepalive_time_ms;
     cfg.keepAliveTimeout = config->keepalive_timeout_ms;

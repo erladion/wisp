@@ -22,7 +22,9 @@ typedef enum {
 
 typedef struct {
   const char* address;    // e.g. "tcp://127.0.0.1:5555"
-  const char* client_id;  // e.g. "Camera-1"
+  // e.g. "Camera-1". Must be unique: a broker ignores a second client using an
+  // id that is already connected. NULL or "" generates one.
+  const char* client_id;
 
   // A Connection_Protocol value, but typed int: a C caller can pass anything,
   // and reading an out-of-range value back as the enum would be undefined. The

@@ -11,7 +11,8 @@ one side) are out of scope. Source of truth for the encodings:
 Clients connect a ZeroMQ **DEALER** socket to the broker's **ROUTER** endpoint
 (any ZeroMQ transport; the stock broker binds `tcp://*:5555` and
 `ipc:///tmp/broker.sock`). The DEALER's ZeroMQ routing id is the client's
-identity — set it to a unique, stable client id.
+identity — set it to a unique, stable client id. ZeroMQ silently ignores a
+second client whose id is already connected.
 
 A message is one ZeroMQ multipart group of up to two application frames:
 
