@@ -139,6 +139,9 @@ add_subdirectory(bindings/polling)
 # machine still builds and installs the full server-side deliverables.
 find_package(QT NAMES Qt6 Qt5 COMPONENTS Core QUIET)
 if (QT_FOUND)
+    # Here as well as in the subdirectories: AUTOMOC applies to the tests too,
+    # and Qt5's moc target is only visible below the directory that finds it.
+    find_package(Qt${QT_VERSION_MAJOR} COMPONENTS Core REQUIRED)
     set(CMAKE_AUTOUIC ON)
     set(CMAKE_AUTOMOC ON)
     set(CMAKE_AUTORCC ON)

@@ -2,6 +2,7 @@
 #define PACKETTABLEMODEL_H
 
 #include <QAbstractTableModel>
+#include <QSet>
 #include <QSortFilterProxyModel>
 
 #include <deque>
