@@ -633,12 +633,19 @@ void Broker::deliverToSubscribers(zmq::socket_t& socket, const broker::MessageHe
   // is asked to distinguish.
   const bool isLocal = !isFromPeer;
 
-  auto findSubscriber = [](const std::vector<Subscriber>* subs, const std::string& id) -> const Subscriber* {
-    if (!subs) {
-      return nullptr;
+  // Whether this client's exact subscription already took this message. Asked
+  // of the registry's per-client map rather than by searching exactSubs, which
+  // would cost exact x wildcard comparisons per message.
+  auto servedByExact = [&](const std::string& clientId) {
+    if (!exactSubs) {
+      return false;
     }
-    auto pos = std::find_if(subs->begin(), subs->end(), [&](const Subscriber& subscriber) { return subscriber.clientId == id; });
-    return pos != subs->end() ? &*pos : nullptr;
+    const std::map<std::string, Origin>* held = m_subscriptions.subscriptionsOf(clientId);
+    if (!held) {
+      return false;
+    }
+    auto it = held->find(header.topic());
+    return it != held->end() && scopeAccepts(it->second, isLocal);
   };
 
   auto deliver = [&](const Subscriber& subscriber) {
@@ -673,8 +680,7 @@ void Broker::deliverToSubscribers(zmq::socket_t& socket, const broker::MessageHe
       // where that subscription accepted this message, or a client holding a
       // local-only exact subscription alongside a wildcard would lose the mesh
       // traffic its wildcard asked for.
-      const Subscriber* exact = findSubscriber(exactSubs, subscriber.clientId);
-      if (exact && scopeAccepts(exact->scope, isLocal)) {
+      if (servedByExact(subscriber.clientId)) {
         continue;
       }
       deliver(subscriber);
