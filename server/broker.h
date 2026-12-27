@@ -3,7 +3,6 @@
 
 #include <zmq.hpp>
 
-#include <algorithm>
 #include <map>
 #include <string>
 #include <thread>
@@ -17,6 +16,7 @@
 #include "logger.h"
 #include "zmqworker.h"
 #include "safequeue.h"
+#include "deduphistory.h"
 #include "subscriptionregistry.h"
 #include "discovery.h"
 #include "meshinterest.h"
@@ -31,67 +31,6 @@ struct ClientState {
   // Deliveries this client refused (full pipe / unroutable) since it
   // connected; surfaced in SystemStats so a lagging client is visible.
   uint64_t droppedMessages = 0;
-};
-
-// A message uuid reduced to 128 bits for dedup: binary uuids are used as-is,
-// anything else (e.g. a 36-char text uuid from an older peer) is hashed down.
-// Fixed-size and allocation-free where the previous string-keyed history paid
-// a heap allocation per message.
-struct MessageId {
-  uint64_t hi;
-  uint64_t lo;
-
-  bool operator==(const MessageId& other) const { return hi == other.hi && lo == other.lo; }
-};
-
-struct MessageIdHash {
-  size_t operator()(const MessageId& id) const { return id.hi ^ (id.lo * 0x9e3779b97f4a7c15ULL); }
-};
-
-// Insert-only open-addressed set of MessageIds: no per-insert allocation
-// (unordered_set pays a node per element). {0,0} marks an empty slot - the
-// caller remaps that one-in-2^128 id. Never grown; callers rotate to a fresh
-// set before the load factor hurts.
-class MessageIdSet {
-public:
-  // capacity must be a power of two, comfortably above the expected fill.
-  explicit MessageIdSet(size_t capacity) : m_slots(capacity), m_count(0) {}
-
-  bool contains(const MessageId& id) const {
-    size_t idx = MessageIdHash{}(id) & (m_slots.size() - 1);
-    while (!isEmptySlot(m_slots[idx])) {
-      if (m_slots[idx] == id) {
-        return true;
-      }
-      idx = (idx + 1) & (m_slots.size() - 1);
-    }
-    return false;
-  }
-
-  void insert(const MessageId& id) {
-    size_t idx = MessageIdHash{}(id) & (m_slots.size() - 1);
-    while (!isEmptySlot(m_slots[idx])) {
-      if (m_slots[idx] == id) {
-        return;
-      }
-      idx = (idx + 1) & (m_slots.size() - 1);
-    }
-    m_slots[idx] = id;
-    m_count++;
-  }
-
-  size_t size() const { return m_count; }
-
-  void clear() {
-    std::fill(m_slots.begin(), m_slots.end(), MessageId{0, 0});
-    m_count = 0;
-  }
-
-private:
-  static bool isEmptySlot(const MessageId& id) { return id.hi == 0 && id.lo == 0; }
-
-  std::vector<MessageId> m_slots;
-  size_t m_count;
 };
 
 // One link to a peer broker: the dialing worker, the address it dialed, and the
@@ -120,7 +59,6 @@ std::string peerLinkId(const std::string& brokerId, const std::string& key);
 }  // namespace Detail
 
 class Broker {
-  static constexpr size_t MaxHistorySize = 10000;
   // Max envelopes drained from the client socket per poll wakeup, so a
   // sustained burst can't starve zombie cleanup and stats.
   static constexpr int MaxMessagesPerWake = 1000;
@@ -129,9 +67,6 @@ class Broker {
   // at once - clearing a hundred in one pass would stall routing for most of a
   // second. The rest are already timed out, so they can wait a sweep.
   static constexpr int MaxRemovalsPerSweep = 16;
-  // Power of two > 2*MaxHistorySize, keeping the dedup sets' load factor
-  // comfortably below 1/3.
-  static constexpr size_t DedupSetCapacity = 32768;
   // How often topics that are no longer wanted, or only further away, are
   // passed on. Batched, as every request/reply leaves a topic behind.
   static constexpr std::chrono::milliseconds InterestSettleInterval{250};
@@ -262,8 +197,6 @@ private:
   // Take in what the dialed links have heard since the last call.
   void applyLinkNews(zmq::socket_t& socket);
 
-  bool isDuplicate(const std::string& uuid);
-
   // Whether this report is one that lists the clients.
   bool isClientListDue(zmq::socket_t& inspectorSocket, std::chrono::steady_clock::time_point now);
 
@@ -320,12 +253,7 @@ private:
   std::uint16_t m_inspectorTcpPort;
   std::string m_inspectorEndpoint;
 
-  // Dedup history as two rotating windows: ids land in the current set, and
-  // once it holds MaxHistorySize the sets swap and the older window is
-  // forgotten - between N and 2N of the most recent ids are remembered, with
-  // no per-message allocation and no eviction bookkeeping.
-  MessageIdSet m_seenCurrent;
-  MessageIdSet m_seenPrevious;
+  DedupHistory m_dedupHistory;
 
   // Stats
   std::chrono::steady_clock::time_point m_startTime;

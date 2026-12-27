@@ -32,28 +32,6 @@ constexpr const char* PEER_WAKE_ENDPOINT = "inproc://peer_wake";
 // dropping. Bounded on purpose - see the message callback in addPeer().
 constexpr std::chrono::milliseconds PEER_INBOUND_WAIT{100};
 
-// Binary uuids map directly onto the 128-bit dedup id; any other shape (e.g. a
-// 36-char text uuid from an older peer) is hashed down with two independent
-// FNV-1a streams.
-MessageId messageIdFrom(const std::string& uuid) {
-  MessageId id;
-  if (uuid.size() == 16) {
-    std::memcpy(&id.hi, uuid.data(), 8);
-    std::memcpy(&id.lo, uuid.data() + 8, 8);
-    return id;
-  }
-
-  std::uint64_t h1 = 14695981039346656037ULL;
-  std::uint64_t h2 = 0x2545f4914f6cdd1dULL;
-  for (const unsigned char c : uuid) {
-    h1 = (h1 ^ c) * 1099511628211ULL;
-    h2 = (h2 ^ c) * 0x9e3779b97f4a7c15ULL;
-  }
-  id.hi = h1;
-  id.lo = h2;
-  return id;
-}
-
 // Queue a DISCONNECT through a peer link before stopping it, so the remote
 // broker forgets the link immediately instead of waiting out its zombie
 // timeout. The worker's shutdown drain sends it as the socket closes.
@@ -178,8 +156,6 @@ Broker::Broker(std::chrono::milliseconds clientTimeout)
       m_discoveryPort(BrokerDiscovery::DefaultPort),
       m_inspectorTcpPort(0),
       m_inspectorEndpoint("ipc:///tmp/broker_inspector.sock"),
-      m_seenCurrent(DedupSetCapacity),
-      m_seenPrevious(DedupSetCapacity),
       m_tapSubscriptions(0),
       m_totalMessages(0),
       m_totalDropped(0),
@@ -489,7 +465,7 @@ void Broker::processMessage(zmq::socket_t& socket,
   // Reserved keys skip the check so heartbeat/control chatter can't churn the
   // dedup windows.
   const bool isReserved = Keys::isReservedKey(header.handler_key());
-  if (!isReserved && isDuplicate(header.message_uuid())) {
+  if (!isReserved && !m_dedupHistory.remember(header.message_uuid())) {
     return;
   }
 
@@ -750,26 +726,6 @@ void Broker::noteDroppedTo(const std::string& clientId) {
     it->second.droppedMessages++;
   }
   m_totalDropped++;
-}
-
-bool Broker::isDuplicate(const std::string& uuid) {
-  MessageId id = messageIdFrom(uuid);
-  if (id.hi == 0 && id.lo == 0) {
-    id.lo = 1;  // {0,0} is MessageIdSet's empty-slot sentinel; remap the 2^-128 collision
-  }
-
-  if (m_seenCurrent.contains(id) || m_seenPrevious.contains(id)) {
-    return true;
-  }
-  m_seenCurrent.insert(id);
-
-  // Rotate the windows once the current one is full; the previous window is
-  // forgotten wholesale, so no per-message eviction is ever needed.
-  if (m_seenCurrent.size() >= MaxHistorySize) {
-    std::swap(m_seenCurrent, m_seenPrevious);
-    m_seenCurrent.clear();
-  }
-  return false;
 }
 
 bool Broker::isClientListDue(zmq::socket_t& inspectorSocket, std::chrono::steady_clock::time_point now) {

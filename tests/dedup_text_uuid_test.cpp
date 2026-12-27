@@ -26,7 +26,7 @@ const std::string kBrokerAddress = "tcp://127.0.0.1:25770";
 // A non-16-byte message_uuid: senders normally leave the uuid empty and the
 // broker stamps a 16-byte binary one, but an older peer may still speak 36-char
 // text uuids. The broker hashes anything that is not 16 bytes down to its 128-bit
-// dedup id (messageIdFrom's FNV fallback) - this exercises exactly that path.
+// dedup id (DedupHistory's FNV fallback) - this exercises exactly that path.
 const std::string kTextUuidA = "11111111-2222-4333-8444-555566667777";  // 36 bytes
 const std::string kTextUuidB = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeffff0000";  // 36 bytes, different
 }  // namespace
@@ -77,7 +77,7 @@ TEST_F(DedupTextUuidTest, SameTextUuidIsDeduplicated) {
     msg.header.set_handler_key("dedup-data");
     msg.header.set_sender_id(pubConfig.clientId);
     msg.header.set_topic(topic);
-    msg.header.set_message_uuid(uuid);  // non-16-byte -> messageIdFrom hashes it
+    msg.header.set_message_uuid(uuid);  // non-16-byte -> DedupHistory hashes it
     msg.payload = payload;
     m_pPublisher->writeMessage(msg);
   };

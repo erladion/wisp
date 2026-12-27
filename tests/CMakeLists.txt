@@ -29,6 +29,7 @@ set(BROKER_TEST_SOURCES
   cluster_swap_unlink_test.cpp
   control_ordering_test.cpp
   dedup_text_uuid_test.cpp
+  dedup_history_test.cpp
   delivery_test.cpp
   discovery_test.cpp
   handshake_test.cpp

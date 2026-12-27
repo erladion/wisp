@@ -2,6 +2,7 @@
 # throughput bench and most of the test suite do exactly that) rather than
 # shelling out to the wisp-broker binary.
 set(WISP_BROKER_PUBLIC_HEADERS
+    deduphistory.h
     discovery.h
     meshinterest.h
     subscriptionregistry.h
@@ -12,6 +13,7 @@ set(WISP_BROKER_PUBLIC_HEADERS
 add_library(WispBrokerObjects OBJECT
   broker.h
   broker.cpp
+  deduphistory.h
   discovery.h
   discovery.cpp
   meshinterest.h
