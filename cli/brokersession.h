@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -72,11 +73,15 @@ private:
   // How long a wait sits on the queue before looking at the interrupt flag.
   static constexpr std::chrono::milliseconds PollSlice{50};
 
+  // Worker thread: re-announce this session and all it subscribed to.
+  void restoreSession();
   bool sendControl(const std::string& key, const std::string& topic = std::string());
 
   Wisp::ConnectionConfig m_config;
   Wisp::SafeQueue<Wisp::Envelope> m_inbound;
   std::unique_ptr<Wisp::ZmqWorker> m_pWorker;
+  // Read by the worker's thread to answer a __RESET__, hence the mutex.
+  std::mutex m_subscriptionsMutex;
   // Held with their scopes so a RESET recovery re-subscribes as narrowly as
   // the original.
   std::vector<std::pair<std::string, Wisp::Origin>> m_subscriptions;

@@ -27,6 +27,7 @@ bool BrokerSession::open(const std::string& address, const std::string& clientId
   // that never completes. Catching here covers what it can reject outright.
   try {
     m_pWorker = std::make_unique<ZmqWorker>(m_config, &m_inbound, nullptr);
+    m_pWorker->setResetCallback([this] { restoreSession(); });
     m_pWorker->start();
   } catch (const std::exception& e) {
     outError = std::string("could not start a session on ") + address + ": " + e.what();
@@ -51,6 +52,8 @@ bool BrokerSession::subscribe(const std::string& topic, Origin scope) {
   }
   Envelope env = Wire::makeControl(Keys::SUBSCRIBE, m_config.clientId, topic);
   env.payload = encodeSubscribeScope(scope);
+  // Held across both, or a __RESET__ in between would miss this topic.
+  std::lock_guard<std::mutex> lock(m_subscriptionsMutex);
   if (!m_pWorker->writeControlMessage(std::move(env))) {
     return false;
   }
@@ -61,6 +64,18 @@ bool BrokerSession::subscribe(const std::string& topic, Origin scope) {
     held->second = scope;
   }
   return true;
+}
+
+// The broker restarted, or timed this session out. This is what keeps a
+// long-running sub alive across that.
+void BrokerSession::restoreSession() {
+  m_pWorker->writeControlMessage(Wire::makeControl(Keys::CONNECT, m_config.clientId));
+  std::lock_guard<std::mutex> lock(m_subscriptionsMutex);
+  for (const auto& [topic, scope] : m_subscriptions) {
+    Envelope env = Wire::makeControl(Keys::SUBSCRIBE, m_config.clientId, topic);
+    env.payload = encodeSubscribeScope(scope);
+    m_pWorker->writeControlMessage(std::move(env));
+  }
 }
 
 bool BrokerSession::publish(const std::string& topic, const std::string& payload, const std::string& replyTopic) {
@@ -98,19 +113,6 @@ bool BrokerSession::receive(Envelope& out, std::chrono::milliseconds timeout) {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (!interrupted()) {
     if (m_inbound.try_pop(out)) {
-      /* A __RESET__ says the broker has no session for this client - it
-         restarted, or timed this one out. Re-announcing and re-sending the
-         subscriptions is what keeps a long-running sub alive across that; the
-         worker handles the socket, but the session state is ours. */
-      if (out.header.handler_key() == Keys::RESET) {
-        sendControl(Keys::CONNECT);
-        for (const auto& entry : m_subscriptions) {
-          Envelope resub = Wire::makeControl(Keys::SUBSCRIBE, m_config.clientId, entry.first);
-          resub.payload = encodeSubscribeScope(entry.second);
-          m_pWorker->writeControlMessage(std::move(resub));
-        }
-        continue;
-      }
       return true;
     }
 

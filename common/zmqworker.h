@@ -31,6 +31,7 @@ public:
   bool writeControlMessage(Envelope msg) override;
   bool writeEncoded(Wire::WireMessagePtr msg) override;
   void setMessageCallback(WorkerMessageCallback callback) override;
+  void setResetCallback(WorkerResetCallback callback) override;
   std::string brokerId() const override;
   std::uint64_t droppedSends() const override { return m_droppedSends.load(std::memory_order_relaxed); }
 
@@ -75,17 +76,20 @@ private:
   // empty one, which is all an older broker sends.
   void noteBrokerId(const std::string& brokerId);
   // Queue `msg` and wake the run() loop if it may be asleep. `timeout` bounds
-  // the wait for room; zero never blocks the caller.
+  // the wait for room; zero never blocks the caller. Nor does the worker's own
+  // thread wait, being the one that makes room.
   template <typename T>
   bool enqueue(SafeQueue<T>& queue, T msg, std::chrono::milliseconds timeout);
-  // Worker thread only (m_dropLogThrottle is unsynchronized).
+  // Worker thread only (the throttles are unsynchronized).
   void noteDroppedSend();
+  void noteDroppedReceive();
 
 private:
   ConnectionConfig m_config;
   SafeQueue<Envelope>* m_pInboundQueue;
   WorkerStatusCallback m_statusCallback;
   WorkerMessageCallback m_messageCallback;
+  WorkerResetCallback m_resetCallback;
 
   std::atomic<bool> m_running;
   std::thread m_workerThread;
@@ -116,6 +120,8 @@ private:
   // Written by the worker thread, read by anyone (see droppedSends()).
   std::atomic<std::uint64_t> m_droppedSends;
   LogThrottle m_dropLogThrottle;
+  std::uint64_t m_droppedReceives;
+  LogThrottle m_receiveDropLogThrottle;
 
   /* sync() state, all guarded by m_syncMutex.
 

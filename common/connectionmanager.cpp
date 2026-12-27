@@ -243,6 +243,9 @@ ConnectionManager::ConnectionManager(const ConnectionConfig& config)
     ConnectionConfig workerConfig = config;
     workerConfig.clientId = m_clientId;
     m_pWorker = std::make_unique<ZmqWorker>(workerConfig, m_queue.get(), statusHandler);
+    // Re-subscribing is idempotent broker-side, so always answer a RESET - a
+    // time-based guard here risks silently dropping a legitimate one.
+    m_pWorker->setResetCallback([this] { resubscribeAll(); });
   }
 
   if (m_pWorker) {
@@ -431,23 +434,13 @@ bool ConnectionManager::sendReplyEnvelope(Envelope reply) {
 }
 
 void ConnectionManager::processingLoop() {
-  auto handleOne = [this](const Envelope& env) {
-    if (env.header.handler_key() == Keys::RESET) {
-      // Re-subscribing is idempotent broker-side, so always answer a RESET -
-      // a time-based guard here risks silently dropping a legitimate one.
-      resubscribeAll();
-    } else {
-      handleMessage(env);
-    }
-  };
-
   Envelope env;
   std::deque<Envelope> batch;
   while (m_queue->pop(env)) {
     if (!m_running) {
       break;
     }
-    handleOne(env);
+    handleMessage(env);
 
     // Everything that queued up while handling drains in one lock
     // acquisition instead of a condition-variable wakeup per message.
@@ -456,7 +449,7 @@ void ConnectionManager::processingLoop() {
       if (!m_running) {
         break;
       }
-      handleOne(queued);
+      handleMessage(queued);
     }
   }
 }

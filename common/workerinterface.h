@@ -12,6 +12,7 @@ namespace Wisp {
 
 using WorkerMessageCallback = std::function<void(const Envelope&)>;
 using WorkerStatusCallback = std::function<void(bool)>;
+using WorkerResetCallback = std::function<void()>;
 
 class WorkerInterface {
 public:
@@ -34,6 +35,14 @@ public:
   virtual bool writeEncoded(Wire::WireMessagePtr msg) = 0;
 
   virtual void setMessageCallback(WorkerMessageCallback cb) = 0;
+
+  /* Called when the broker has lost this client's session and wants every
+     subscription again. Set it before start().
+
+     Runs on the worker thread, so it neither waits for a client that is busy
+     with other messages nor gets lost when there are too many of them. Without
+     it a __RESET__ is delivered like any other message, and can be. */
+  virtual void setResetCallback(WorkerResetCallback cb) = 0;
 
   /* Block until the broker has processed everything handed to this worker
      before the call, or `timeout` elapses.

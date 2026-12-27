@@ -26,6 +26,9 @@ constexpr std::chrono::milliseconds QUEUE_WAIT{100};
 // wrong. Past the default heartbeat, so a broker has had two chances to answer.
 constexpr std::chrono::seconds NO_ANSWER_HINT_DELAY{5};
 
+// The worker whose thread this is, if any; see ZmqWorker::enqueue.
+thread_local const ZmqWorker* t_pCurrentWorker = nullptr;
+
 }  // namespace
 
 class ZmqWorker::SocketPipe final : public SendPipe {
@@ -52,6 +55,8 @@ ZmqWorker::ZmqWorker(const ConnectionConfig& config, SafeQueue<Envelope>* inboun
       m_backlog(m_controlQueue, m_outboundQueue, m_encodedQueue),
       m_droppedSends(0),
       m_dropLogThrottle(),
+      m_droppedReceives(0),
+      m_receiveDropLogThrottle(),
       m_heartbeatsSent(0),
       m_acksReceived(0),
       m_syncRequested(false),
@@ -155,6 +160,9 @@ bool ZmqWorker::sync(std::chrono::milliseconds timeout) {
 // dropped, as best-effort delivery does everywhere else in the stack.
 template <typename T>
 bool ZmqWorker::enqueue(SafeQueue<T>& queue, T msg, std::chrono::milliseconds timeout) {
+  if (t_pCurrentWorker == this) {
+    timeout = std::chrono::milliseconds::zero();
+  }
   bool wasEmpty = false;
   if (!queue.push(std::move(msg), timeout, wasEmpty)) {
     return false;
@@ -197,6 +205,17 @@ void ZmqWorker::noteDroppedSend() {
                                    " message(s) so far: the send pipe to the broker is full (publishing faster than it can be delivered)");
 }
 
+// The consumer has fallen a whole queue behind. Only logged: unlike a send,
+// nobody can act on the count in the program.
+void ZmqWorker::noteDroppedReceive() {
+  m_droppedReceives++;
+  if (!m_receiveDropLogThrottle.ready()) {
+    return;
+  }
+  Logger::Log(Logger::Warning, "Client '" + m_config.clientId + "' lost " + std::to_string(m_droppedReceives) +
+                                   " received message(s) so far: its callbacks are not keeping up");
+}
+
 void ZmqWorker::wake() {
   // A refused send is fine: pings already in the pipe guarantee a wakeup, and
   // anything queued before run() binds the PULL end is picked up by the
@@ -210,8 +229,13 @@ void ZmqWorker::setMessageCallback(WorkerMessageCallback callback) {
   m_messageCallback = callback;
 }
 
+void ZmqWorker::setResetCallback(WorkerResetCallback callback) {
+  m_resetCallback = callback;
+}
+
 void ZmqWorker::run() {
   blockHostSignals();
+  t_pCurrentWorker = this;
   try {
     runLoop();
   } catch (const zmq::error_t& e) {
@@ -334,15 +358,17 @@ bool ZmqWorker::receive(zmq::socket_t& socket, LinkState& link, Envelope& inboun
 
   const std::string& key = inbound.header.handler_key();
   const bool isAck = key == Keys::HEARTBEAT_ACK;
+  const bool isReset = key == Keys::RESET;
 
   // Before the status callback below, which is what makes the client send
   // its subscriptions: the broker is identified before anything it routes
   // can come back (see WorkerInterface::brokerId).
-  if (isAck || key == Keys::RESET) {
+  if (isAck || isReset) {
     noteBrokerId(inbound.header.sender_id());
   }
 
-  if (!link.isOnline) {
+  const bool isComingOnline = !link.isOnline;
+  if (isComingOnline) {
     link.isOnline = true;
     link.isAwaitingFirstAnswer = false;
     reportStatus(true);
@@ -356,6 +382,11 @@ bool ZmqWorker::receive(zmq::socket_t& socket, LinkState& link, Envelope& inboun
       m_acksReceived++;
     }
     m_syncCv.notify_all();
+  } else if (isReset && m_resetCallback) {
+    // Coming online has just made the client send its subscriptions.
+    if (!isComingOnline || !m_statusCallback) {
+      m_resetCallback();
+    }
   } else {
     deliver(inbound);
   }
@@ -366,7 +397,9 @@ void ZmqWorker::deliver(Envelope& inbound) {
   if (m_pInboundQueue) {
     // Single timed attempt: if the consumer can't keep up, drop -
     // delivery is best-effort everywhere else in the stack too.
-    (void)m_pInboundQueue->push(std::move(inbound), QUEUE_WAIT);
+    if (!m_pInboundQueue->push(std::move(inbound), QUEUE_WAIT) && m_running) {
+      noteDroppedReceive();
+    }
   } else if (m_messageCallback) {
     m_messageCallback(inbound);
   }
