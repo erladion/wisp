@@ -111,19 +111,19 @@ private:
   Logger& operator=(const Logger&) = delete;
 
   // WISP_LOG_LEVEL sets the starting minimum level ("debug", "info",
-  // "warn"/"warning", "error"). Unset or unrecognized logs everything,
-  // matching the behavior before the filter existed.
+  // "warn"/"warning", "error"). Unset or unrecognized means Info: Debug has
+  // lines per request, too costly for the threads that write them.
   static Level initialLevel() {
     const char* env = std::getenv("WISP_LOG_LEVEL");
     if (!env) {
-      return Debug;
+      return Info;
     }
     std::string value(env);
     for (char& c : value) {
       c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
-    if (value == "info") {
-      return Info;
+    if (value == "debug") {
+      return Debug;
     }
     if (value == "warning" || value == "warn") {
       return Warning;
@@ -131,7 +131,7 @@ private:
     if (value == "error") {
       return Error;
     }
-    return Debug;
+    return Info;
   }
 
   void logInternal(Level level, const std::string& msg) {

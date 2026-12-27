@@ -582,7 +582,7 @@ bool Broker::handleClientMessage(zmq::socket_t& socket, const broker::MessageHea
       const Origin scope = decodeSubscribeScope(payload.data<char>(), payload.size());
       bool changed = m_subscriptions.subscribe(senderId, header.topic(), scope);
       if (changed) {
-        Logger::Log(Logger::Info, "Client " + senderId + " Subscribed to " + header.topic());
+        Logger::Log(Logger::Debug, "Client " + senderId + " Subscribed to " + header.topic());
       }
       if (isLink) {
         int& distance = m_inboundLinks[senderId].edge.heard[header.topic()];
@@ -599,7 +599,7 @@ bool Broker::handleClientMessage(zmq::socket_t& socket, const broker::MessageHea
 
   if (key == Keys::UNSUBSCRIBE) {
     if (m_subscriptions.unsubscribe(senderId, header.topic())) {
-      Logger::Log(Logger::Info, "Client " + senderId + " Unsubscribed from " + header.topic());
+      Logger::Log(Logger::Debug, "Client " + senderId + " Unsubscribed from " + header.topic());
       if (isLink) {
         m_inboundLinks[senderId].edge.heard.erase(header.topic());
       }

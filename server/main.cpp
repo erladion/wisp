@@ -42,7 +42,7 @@ void printUsage(const char* program) {
       "  WISP_PEERS          comma-separated peer broker endpoints to dial directly,\n"
       "                      for networks UDP discovery can't reach (subnets,\n"
       "                      containers, k8s), e.g. tcp://10.0.0.2:5555,tcp://10.0.0.3:5555\n"
-      "  WISP_LOG_LEVEL      minimum log severity: debug, info, warn, error\n"
+      "  WISP_LOG_LEVEL      minimum log severity: debug, info (default), warn, error\n"
       "  WISP_INSPECTOR_SOCK local inspector tap endpoint (default\n"
       "                      ipc:///tmp/broker_inspector.sock). Give each broker on\n"
       "                      a host its own, or they take the tap from each other.\n",

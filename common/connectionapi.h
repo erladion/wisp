@@ -134,7 +134,7 @@ CONN_API void unregisterCallback(const char* topic, void* userData);
 
 // Discard library log output below `level` (a Wisp_Log_Level value). The
 // WISP_LOG_LEVEL environment variable ("debug", "info", "warn", "error") sets
-// the starting level; unset logs everything. May be called before
+// the starting level; unset means WISP_LOG_INFO. May be called before
 // initConnection and adjusted at any time.
 CONN_API void setLogLevel(int level);
 
