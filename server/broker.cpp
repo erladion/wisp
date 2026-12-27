@@ -632,10 +632,9 @@ void Broker::deliverToSubscribers(zmq::socket_t& socket, const broker::MessageHe
     return;
   }
 
-  // Everything reaching this broker from one of its own clients is local; the
-  // rest crossed a peer link. That is the whole of what a subscription's scope
-  // is asked to distinguish.
-  const bool isLocal = !isFromPeer;
+  // A message crosses a peer link whichever end dialed it: one this broker
+  // dialed sets isFromPeer, while a peer that dialed in looks like a client.
+  const bool isLocal = !isFromPeer && !isPeerLinkId(senderId);
 
   // Whether this client's exact subscription already took this message. Asked
   // of the registry's per-client map rather than by searching exactSubs, which

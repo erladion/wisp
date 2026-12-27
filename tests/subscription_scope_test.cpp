@@ -317,6 +317,43 @@ TEST_F(SubscriptionScopeTest, AWildcardCoversWhatANarrowerExactSubscriptionRefus
   localExact->stop();
 }
 
+/* The dialed broker sees its peer as one more client, so there the origin has to
+   come from who the sender is rather than from which socket it arrived on. */
+TEST_F(SubscriptionScopeTest, TrafficFromAPeerThatDialedInCountsAsMesh) {
+  SafeQueue<Envelope> meshInbound;
+  SafeQueue<Envelope> localInbound;
+  auto wantsMesh = startClient(kUpstream, "scope-dialed-mesh", &meshInbound);
+  auto wantsLocal = startClient(kUpstream, "scope-dialed-local", &localInbound);
+  subscribeScoped(*wantsMesh, "scope-dialed-mesh", kTopic, Origin::Mesh);
+  subscribeScoped(*wantsLocal, "scope-dialed-local", kTopic, Origin::Local);
+  ASSERT_TRUE(wantsMesh->sync(3000ms));
+  ASSERT_TRUE(wantsLocal->sync(3000ms));
+
+  m_pDownstream->connectToPeer(kUpstream);
+  auto remotePublisher = startClient(kDownstream, "scope-dialed-remote-pub", nullptr);
+
+  Envelope received;
+  EXPECT_TRUE(waitFor(
+      [&] {
+        publish(*remotePublisher, "scope-dialed-remote-pub", kTopic, "from-mesh");
+        return popWithTimeout(meshInbound, received, 200ms);
+      },
+      5000ms, 100ms))
+      << "a mesh-only subscriber on the dialed broker never got the mesh's traffic";
+
+  // The first local message has to be the local one: anything the link carried
+  // was routed ahead of it.
+  auto localPublisher = startClient(kUpstream, "scope-dialed-local-pub", nullptr);
+  publish(*localPublisher, "scope-dialed-local-pub", kTopic, "from-local");
+  ASSERT_TRUE(popWithTimeout(localInbound, received, 3000ms));
+  EXPECT_EQ(received.payload, "from-local") << "a local-only subscriber was sent traffic that crossed a link";
+
+  localPublisher->stop();
+  remotePublisher->stop();
+  wantsLocal->stop();
+  wantsMesh->stop();
+}
+
 // Mesh-only is the mirror image, and worth its own case: a bridge that reacts
 // to its own broker's traffic would loop.
 TEST_F(SubscriptionScopeTest, AMeshOnlySubscriberIgnoresItsOwnBrokersTraffic) {

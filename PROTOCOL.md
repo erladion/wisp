@@ -156,7 +156,7 @@ naming which origins the subscriber wants:
 | Value | Meaning |
 |---|---|
 | `1` | local — published by a client of the receiving broker |
-| `2` | mesh — arrived across a peer link |
+| `2` | mesh — arrived across a peer link, whichever broker dialed it |
 | `3` | both |
 
 An **absent payload means both**, which is what every client sent before this
