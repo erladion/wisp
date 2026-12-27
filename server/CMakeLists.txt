@@ -14,6 +14,8 @@ add_library(WispBrokerObjects OBJECT
   broker.cpp
   discovery.h
   discovery.cpp
+  meshinterest.h
+  meshinterest.cpp
 )
 set_target_properties(WispBrokerObjects PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(WispBrokerObjects PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

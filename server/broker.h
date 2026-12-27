@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <map>
-#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -102,17 +101,6 @@ struct PeerLink {
   std::string linkId;
   std::unique_ptr<ZmqWorker> worker;
   std::shared_ptr<LinkInbox> inbox;
-  InterestEdge edge;
-  // Not yet told anything; the broker thread does that when it next looks.
-  bool isNew = true;
-};
-
-// A peer that dialed this broker. Its subscriptions live in the registry like
-// any client's; this holds what it is told in return.
-struct InboundLink {
-  InterestEdge edge;
-  // Set when it could not be sent all it should know, or is due a refresh.
-  bool needsSnapshot = true;
 };
 
 namespace Detail {
@@ -144,10 +132,6 @@ class Broker {
   // Power of two > 2*MaxHistorySize, keeping the dedup sets' load factor
   // comfortably below 1/3.
   static constexpr size_t DedupSetCapacity = 32768;
-  /* Topics a link names individually before it asks for everything instead.
-     Saturation costs efficiency, never correctness, and ends once the count
-     has halved. */
-  static constexpr std::size_t MaxInterestTopics = 1000;
   // How often topics that are no longer wanted, or only further away, are
   // passed on. Batched, as every request/reply leaves a topic behind.
   static constexpr std::chrono::milliseconds InterestSettleInterval{250};
@@ -267,30 +251,10 @@ private:
   // Count a refused SUBSCRIBE and report periodically (see LogThrottle).
   void noteRejectedSubscription(const std::string& clientId, const std::string& reason);
 
-  /* Mesh interest: what each link's far side is told is wanted on this side.
-
-     For any link that is what this broker's own clients want from the mesh plus
-     what every other link asked for, so a distant subscriber's interest crosses
-     the mesh one link at a time, whichever end dialed. See InterestMap for how
-     it is kept from circulating forever. */
-
-  // How far away the nearest subscriber to `topic` is as seen from a peer,
-  // leaving out what the broker tagged `exceptTag` wants. 0 when nobody wants it.
-  int interestDistance(const std::string& topic, const std::string& exceptTag) const;
-
-  // Pass on a change in who wants `topic`. Only news that brings it closer goes
-  // out at once; the rest waits for settleInterest().
+  // Run MeshInterest against this broker's links: pass on a change in who wants
+  // `topic`, and what was put off until now.
   void noteInterest(zmq::socket_t& socket, const std::string& topic);
   void settleInterest(zmq::socket_t& socket);
-
-  // Bring one link up to date on one topic. False if that was put off.
-  bool updateDialed(PeerLink& peer, const std::string& topic, bool settling);
-  bool updateInbound(zmq::socket_t& socket, const std::string& clientId, InboundLink& link, const std::string& topic, bool settling);
-
-  // Work out everything `edge` should be told, from nothing.
-  void rebuildTold(InterestEdge& edge) const;
-  void tellDialedEverything(PeerLink& peer);
-  void sendSnapshot(zmq::socket_t& socket, const std::string& clientId, InboundLink& link);
 
   // A link that dialed this broker has (re)started its session.
   void greetInboundLink(zmq::socket_t& socket, const std::string& clientId);
@@ -328,9 +292,6 @@ private:
 
   SubscriptionRegistry m_subscriptions;
 
-  // Peers that dialed this broker, by client id.
-  std::unordered_map<std::string, InboundLink> m_inboundLinks;
-
   // Links told to unlink, by client id, with the cluster they were left in.
   std::unordered_map<std::string, std::string> m_unlinkedPeers;
 
@@ -344,9 +305,8 @@ private:
   // alongside so the same remote reached under two keys is only linked once.
   std::mutex m_peersMutex;
   std::unordered_map<std::string, PeerLink> m_peers;
-  // Topics whose loss of interest has yet to be passed on. Shares the mutex, as
-  // removing a peer adds to it.
-  std::set<std::string> m_unsettledTopics;
+  // Shares the mutex, as adding and removing peers changes it.
+  MeshInterest m_interest;
 
   SafeQueue<Envelope> m_peerInboundQueue;
 

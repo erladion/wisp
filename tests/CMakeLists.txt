@@ -35,6 +35,7 @@ set(BROKER_TEST_SOURCES
   inspector_tap_test.cpp
   interest_routing_test.cpp
   mesh_interest_test.cpp
+  mesh_interest_unit_test.cpp
   message_size_limit_test.cpp
   peer_backpressure_test.cpp
   peer_link_test.cpp
