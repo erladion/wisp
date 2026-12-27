@@ -47,6 +47,7 @@ set(BROKER_TEST_SOURCES
   request_reply_test.cpp
   safequeue_test.cpp
   polling_adapter_test.cpp
+  send_backlog_test.cpp
   session_recovery_test.cpp
   signal_test.cpp
   set_cluster_test.cpp

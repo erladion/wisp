@@ -28,7 +28,7 @@ const std::string kRouterAddress = "tcp://127.0.0.1:25557";
 /* Enough backlogged control messages to overrun the send pipe while the ROUTER
    below is not reading. ZeroMQ counts its high-water marks in messages
    (1000 either side by default), so a few thousand unread ones back the sender
-   up; this stays well under CONTROL_BACKLOG_LIMIT, which would start dropping
+   up; this stays well under SendBacklog::ControlLimit, which would start dropping
    the oldest instead of holding them. */
 constexpr int SUBSCRIBE_COUNT = 5000;
 

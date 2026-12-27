@@ -63,6 +63,7 @@ set(WISP_PUBLIC_HEADERS
 # both zmqworker.h and wireframe.h, and exposes a zmq::context_t of its own),
 # as does anything driving a raw ZmqWorker or reading an Envelope.
 set(WISP_INTERNAL_HEADERS
+    sendbacklog.h
     wireframe.h
     workerinterface.h
     zmqframes.h
@@ -76,6 +77,8 @@ add_library(WispObjects OBJECT
     ${PROTO_GENERATED_HEADERS}
     zmqworker.h
     zmqworker.cpp
+    sendbacklog.h
+    sendbacklog.cpp
     beacon.h
     beacon.cpp
     callbackregistry.h

@@ -14,6 +14,7 @@
 #include "config.h"
 #include "logger.h"
 #include "safequeue.h"
+#include "sendbacklog.h"
 #include "wireframe.h"
 #include "workerinterface.h"
 
@@ -38,12 +39,36 @@ public:
   bool sync(std::chrono::milliseconds timeout) override;
 
 private:
+  // What the run loop knows about the connection.
+  struct LinkState {
+    std::chrono::milliseconds heartbeatInterval;
+    std::chrono::milliseconds serverTimeout;
+    std::chrono::steady_clock::time_point lastHeartbeat;
+    std::chrono::steady_clock::time_point lastReceived;
+    bool isOnline = false;
+    // Only until the first answer; losing a broker later is reported as that.
+    bool isAwaitingFirstAnswer = true;
+  };
+
+  class SocketPipe;
+
   // Thread entry: runs runLoop() behind an exception barrier. A zmq::error_t
   // from socket setup (malformed address, routing id outside 1-255 bytes)
   // must be logged and reported offline, not escape the thread and terminate
   // the process.
   void run();
   void runLoop();
+  LinkState initialLinkState() const;
+  // Take in one message. `inbound` is only passed in to reuse its buffers.
+  bool receive(zmq::socket_t& socket, LinkState& link, Envelope& inbound);
+  // Hand a message on to whoever this worker works for.
+  void deliver(Envelope& inbound);
+  // Send the heartbeat a waiting sync() asked for. Everything queued ahead of it
+  // must have gone out.
+  void answerSync(zmq::socket_t& socket, LinkState& link);
+  // Heartbeat when due, and notice a broker that never answered or fell silent.
+  void checkLiveness(zmq::socket_t& socket, LinkState& link);
+  void reportStatus(bool isOnline);
   void sendHeartbeat(zmq::socket_t& socket);
   void wake();
   // Record the broker's own id from one of its control answers; ignores an
@@ -80,10 +105,8 @@ private:
   // uses this or m_outboundQueue, never both: the broker's peer links publish
   // only pre-encoded messages, client links only envelopes.
   SafeQueue<Wire::WireMessagePtr> m_encodedQueue;
-  // Set once this worker is handed a pre-encoded message, and never cleared.
-  // Draining a queue takes its mutex, so without this every client worker
-  // would pay a lock per loop iteration for a queue that is always empty.
-  std::atomic<bool> m_hasEncoded;
+  // Takes from the three queues above, on the worker thread.
+  SendBacklog m_backlog;
 
   // Latched by the worker thread from the broker's control answers, read by the
   // processing thread on the messages it dispatches (see brokerId()).

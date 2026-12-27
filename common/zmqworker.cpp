@@ -6,8 +6,6 @@
 #include "wireframe.h"
 #include "zmqframes.h"
 
-#include <deque>
-
 namespace Wisp {
 
 namespace {
@@ -19,23 +17,6 @@ namespace {
 constexpr const char* WAKE_ENDPOINT_PREFIX = "inproc://worker_wake_";
 std::atomic<std::uint64_t> g_wakeCounter{0};
 
-/* How many control messages the client can have in flight before any are
-   lost, on the queue and again in the send backlog.
-
-   Answering a __RESET__ means re-sending every subscription held, in one
-   burst, and losing any of them costs a topic silently. So the bound is
-   derived from the broker's per-client subscription cap rather than picked -
-   raising that cap raises this with it - plus headroom for the connect and
-   request/reply control traffic travelling alongside. */
-constexpr std::size_t CONTROL_BACKLOG_LIMIT = MAX_SUBSCRIPTIONS_PER_CLIENT + 1024;
-
-/* The same for data held back while a control message is still on its way (see
-   the send ordering in runLoop). Losing data is what best-effort delivery
-   already permits, so this is only wide enough to ride out the poll iteration
-   or two that control takes to drain, and matches the outbound queue's own
-   depth rather than the subscription cap. */
-constexpr std::size_t DATA_BACKLOG_LIMIT = 5000;
-
 // How long a producer waits for room in a worker queue before giving up. Short
 // enough that a stalled worker can't hold a caller for long, long enough to
 // ride out a brief burst.
@@ -45,15 +26,20 @@ constexpr std::chrono::milliseconds QUEUE_WAIT{100};
 // wrong. Past the default heartbeat, so a broker has had two chances to answer.
 constexpr std::chrono::seconds NO_ANSWER_HINT_DELAY{5};
 
-// Lets one send loop serve both the envelope queues and the pre-encoded one.
-const Envelope& deref(const Envelope& env) {
-  return env;
-}
-
-const Wire::WireMessage& deref(const Wire::WireMessagePtr& msg) {
-  return *msg;
-}
 }  // namespace
+
+class ZmqWorker::SocketPipe final : public SendPipe {
+public:
+  SocketPipe(ZmqWorker& worker, zmq::socket_t& socket) : m_worker(worker), m_socket(socket) {}
+
+  bool send(const Envelope& message) override { return Wire::send(m_socket, message); }
+  bool send(const Wire::WireMessage& message) override { return Wire::send(m_socket, message); }
+  void noteDropped() override { m_worker.noteDroppedSend(); }
+
+private:
+  ZmqWorker& m_worker;
+  zmq::socket_t& m_socket;
+};
 
 ZmqWorker::ZmqWorker(const ConnectionConfig& config, SafeQueue<Envelope>* inboundQueue, WorkerStatusCallback statusCb)
     : m_config(config),
@@ -62,8 +48,8 @@ ZmqWorker::ZmqWorker(const ConnectionConfig& config, SafeQueue<Envelope>* inboun
       m_running(false),
       m_context(1),
       m_wakePush(m_context, ZMQ_PUSH),
-      m_controlQueue(CONTROL_BACKLOG_LIMIT),
-      m_hasEncoded(false),
+      m_controlQueue(SendBacklog::ControlLimit),
+      m_backlog(m_controlQueue, m_outboundQueue, m_encodedQueue),
       m_droppedSends(0),
       m_dropLogThrottle(),
       m_heartbeatsSent(0),
@@ -194,9 +180,6 @@ bool ZmqWorker::writeControlMessage(Envelope msg) {
    let one dead link set the pace for all the others. Forwarded traffic is
    data, best-effort like data everywhere else, so a full queue drops it. */
 bool ZmqWorker::writeEncoded(Wire::WireMessagePtr msg) {
-  // Relaxed: the queue's own mutex synchronizes the message itself, and a
-  // momentarily stale read only costs one extra poll cycle before the drain.
-  m_hasEncoded.store(true, std::memory_order_relaxed);
   return enqueue(m_encodedQueue, std::move(msg), std::chrono::milliseconds::zero());
 }
 
@@ -237,9 +220,7 @@ void ZmqWorker::run() {
     // offline and exit cleanly; stop() can still join us.
     Logger::Log(Logger::Error, "Client '" + m_config.clientId + "' connection worker stopped: " + std::string(e.what()) +
                                    " - check the address and client id in the ConnectionConfig");
-    if (m_statusCallback) {
-      m_statusCallback(false);
-    }
+    reportStatus(false);
   }
 }
 
@@ -264,67 +245,15 @@ void ZmqWorker::runLoop() {
   // from an unknown identity draws a __RESET__ (see PROTOCOL.md, Sessions).
   (void)Wire::send(socket, Wire::makeControlHeader(Keys::CONNECT, m_config.clientId), std::string());
 
-  // Heartbeat cadence and offline detection come from the connection config;
-  // non-positive values fall back to the defaults. The silence window must
-  // exceed the heartbeat interval or the connection would flap offline
-  // between heartbeats - correct such configs upward rather than honor them.
-  const auto heartbeatInterval = std::chrono::milliseconds(m_config.keepAliveTime > 0 ? m_config.keepAliveTime : 3000);
-  auto serverTimeout = std::chrono::milliseconds(m_config.keepAliveTimeout > 0 ? m_config.keepAliveTimeout : 10000);
-  if (serverTimeout <= heartbeatInterval) {
-    serverTimeout = heartbeatInterval * 3;
-    Logger::Log(Logger::Warning, "keepAliveTimeout <= keepAliveTime; raising the timeout to " + std::to_string(serverTimeout.count()) + " ms");
-  }
+  LinkState link = initialLinkState();
+  reportStatus(link.isOnline);
+
+  SocketPipe pipe(*this, socket);
 
   // Idle tick only: sends and receives wake the poll via sockets, so this
   // just paces heartbeat/timeout checks. Keep it well under the heartbeat
   // interval; raising it further mostly saves idle wakeups.
-  auto pollTimeout = std::chrono::milliseconds(100);
-  auto lastHeartbeat = std::chrono::steady_clock::now() - heartbeatInterval;
-  bool isOnline = false;
-  auto lastRxTime = std::chrono::steady_clock::now();
-  // Only until the first answer; losing a broker later is reported as that.
-  bool awaitingFirstAnswer = true;
-
-  if (m_statusCallback) {
-    m_statusCallback(isOnline);
-  }
-
-  std::deque<Envelope> batch;
-  std::deque<Wire::WireMessagePtr> encodedBatch;
-  // Control messages waiting for room in the send pipe; see flushControl.
-  std::deque<Envelope> controlBacklog;
-  // Data waiting for the control ahead of it to be sent; see the send ordering
-  // below.
-  std::deque<Envelope> dataBacklog;
-
-  // Envelopes are serialized here; pre-encoded messages go straight out.
-  const auto sendBatch = [&](auto& queued) {
-    for (const auto& msg : queued) {
-      const bool sent = Wire::send(socket, deref(msg));
-      if (!sent) {
-        noteDroppedSend();
-      }
-    }
-  };
-
-  /* Send as much of the control backlog as the pipe will take, in order.
-     True once it is empty.
-
-     Control messages are state, not data. A dropped data message costs one
-     message and tells the publisher it is outrunning the broker; a dropped
-     __SUBSCRIBE__ costs a topic silently, until something triggers a RESET.
-     So these are held and retried rather than dropped - a client re-sending a
-     full subscription set (RESET recovery) exceeds the socket's send
-     high-water mark long before it exceeds anything else. */
-  const auto flushControl = [&] {
-    while (!controlBacklog.empty()) {
-      if (!Wire::send(socket, controlBacklog.front())) {
-        return false;
-      }
-      controlBacklog.pop_front();
-    }
-    return true;
-  };
+  const auto pollTimeout = std::chrono::milliseconds(100);
 
   // Reused across receives; when the envelope is moved into the inbound queue
   // its buffers are stolen anyway, but on the callback path (peer links) the
@@ -334,22 +263,18 @@ void ZmqWorker::runLoop() {
   while (m_running) {
     // POLLOUT only while control messages are waiting, so the retry happens
     // the moment the pipe has room instead of after a poll timeout.
-    short socketEvents = ZMQ_POLLIN;
-    if (!controlBacklog.empty()) {
-      socketEvents |= ZMQ_POLLOUT;
-    }
+    const bool isBlocked = m_backlog.isBlocked();
     zmq::pollitem_t items[] = {
-        {socket.handle(), 0, socketEvents, 0},
+        {socket.handle(), 0, static_cast<short>(isBlocked ? ZMQ_POLLIN | ZMQ_POLLOUT : ZMQ_POLLIN), 0},
         {wakePull.handle(), 0, ZMQ_POLLIN, 0},
     };
 
     // A pending backlog always waits on the poll: spinning at a zero timeout
     // would burn the CPU until the pipe drains, which is what POLLOUT is for.
-    const bool spin = didWork && controlBacklog.empty();
-    zmq::poll(items, 2, spin ? std::chrono::milliseconds(0) : pollTimeout);
+    zmq::poll(items, 2, didWork && !isBlocked ? std::chrono::milliseconds(0) : pollTimeout);
     didWork = false;
 
-    // Clear pending wake pings; the queue drains below pick up the data.
+    // Clear pending wake pings; the backlog below picks up the data.
     if (items[1].revents & ZMQ_POLLIN) {
       zmq::message_t ping;
       while (wakePull.recv(ping, zmq::recv_flags::dontwait)) {
@@ -357,171 +282,16 @@ void ZmqWorker::runLoop() {
     }
 
     if (items[0].revents & ZMQ_POLLIN) {
-      // DEALER never carries the routing-id frame, so the first frame is the
-      // header - Wire::recv reads it plus any payload continuation frame.
-      if (Wire::recv(socket, inbound, zmq::recv_flags::none)) {
-        didWork = true;
-        lastRxTime = std::chrono::steady_clock::now();
-
-        // Before the status callback below, which is what makes the client send
-        // its subscriptions: the broker is identified before anything it routes
-        // can come back (see WorkerInterface::brokerId).
-        if (inbound.header.handler_key() == Keys::HEARTBEAT_ACK || inbound.header.handler_key() == Keys::RESET) {
-          noteBrokerId(inbound.header.sender_id());
-        }
-
-        if (!isOnline) {
-          isOnline = true;
-          awaitingFirstAnswer = false;
-          if (m_statusCallback) {
-            m_statusCallback(isOnline);
-          }
-        }
-
-        if (inbound.header.handler_key() == Keys::HEARTBEAT_ACK) {
-          // Liveness (lastRxTime was updated above), and the evidence sync()
-          // waits on: the Nth ack answers the Nth heartbeat.
-          {
-            std::lock_guard<std::mutex> syncLock(m_syncMutex);
-            m_acksReceived++;
-          }
-          m_syncCv.notify_all();
-        } else if (m_pInboundQueue) {
-          // Single timed attempt: if the consumer can't keep up, drop -
-          // delivery is best-effort everywhere else in the stack too.
-          (void)m_pInboundQueue->push(std::move(inbound), std::chrono::milliseconds(100));
-        } else if (m_messageCallback) {
-          m_messageCallback(inbound);
-        }
-      }
+      didWork = receive(socket, link, inbound);
     }
+    didWork = m_backlog.pump(pipe, link.isOnline) || didWork;
 
-    // Each queue drains in one lock acquisition per wakeup instead of one per
-    // element. dontwait sends: a full send pipe (broker down or stalled) must
-    // not wedge this thread - stop() needs the loop alive to join it. Overflow
-    // is dropped; subscriptions resync via the RESET handshake on reconnect.
-    if (m_controlQueue.drainTo(batch) > 0) {
-      for (Envelope& queued : batch) {
-        controlBacklog.push_back(std::move(queued));
-      }
+    // An offline worker holds its data, so it answers no sync(): there is no
+    // broker to have processed anything.
+    if (link.isOnline && m_backlog.isEmpty()) {
+      answerSync(socket, link);
     }
-    if (!controlBacklog.empty()) {
-      // Bounded so an unreachable broker can't grow this without limit. The
-      // oldest go first, and are counted like any other dropped send; the
-      // RESET handshake rebuilds subscription state once the link is back.
-      while (controlBacklog.size() > CONTROL_BACKLOG_LIMIT) {
-        controlBacklog.pop_front();
-        noteDroppedSend();
-      }
-      if (flushControl()) {
-        didWork = true;
-      }
-    }
-
-    // Data messages wait for the connection to be online. Not a protocol
-    // requirement (the broker routes a publish even from an unknown session);
-    // holding just avoids pushing payloads at a broker that may not be
-    // reachable. Messages queued while offline are held, not dropped.
-    if (isOnline && m_outboundQueue.drainTo(batch) > 0) {
-      // Straight from the drain when there is nothing to be ordered against,
-      // which is the steady state: the control queue only fills when the
-      // application subscribes, and heartbeats bypass it. Only the case that
-      // has to wait pays for the move into the backlog.
-      if (dataBacklog.empty() && controlBacklog.empty() && m_controlQueue.empty()) {
-        sendBatch(batch);
-        didWork = true;
-      } else {
-        for (Envelope& queued : batch) {
-          dataBacklog.push_back(std::move(queued));
-        }
-        // Bounded like the control backlog: a producer must not be able to grow
-        // this without limit while the send is held.
-        while (dataBacklog.size() > DATA_BACKLOG_LIMIT) {
-          dataBacklog.pop_front();
-          noteDroppedSend();
-        }
-      }
-    }
-
-    /* Data leaves only once no control message is still waiting anywhere -
-       above for the common path, here for what had to wait.
-
-       Control carries state that data depends on: a publish arriving ahead of
-       its client's __SUBSCRIBE__ is routed by a broker that does not have the
-       subscription yet. A request loses its reply exactly that way, since the
-       reply topic is subscribed by a control message sent just before it.
-
-       Both conditions are needed. The backlog can hold a __SUBSCRIBE__
-       flushControl() could not place in a full pipe; the queue can hold one
-       pushed after this iteration's control drain, which is the wider window of
-       the two - a producer sending a control message and then a data message
-       lands either side of it in ordinary use. Checking the queue *after*
-       draining the data is what makes the order sound: anything enqueued before
-       the data now in hand is by then either sent or still in that queue.
-
-       Delaying costs a poll iteration at most, since control drains every one
-       of them. */
-    if (!dataBacklog.empty() && controlBacklog.empty() && m_controlQueue.empty()) {
-      sendBatch(dataBacklog);
-      dataBacklog.clear();
-      didWork = true;
-    }
-
-    /* Pre-encoded data (peer links). Gated on control the same way, but without
-       a backlog of its own: a peer link subscribes only as interest changes, so
-       the narrow window this leaves can only cost a forwarded message at that
-       instant - which peer delivery already
-       treats as droppable, unlike a client's request losing its reply. */
-    if (isOnline && controlBacklog.empty() && m_controlQueue.empty() && m_hasEncoded.load(std::memory_order_relaxed) &&
-        m_encodedQueue.drainTo(encodedBatch) > 0) {
-      sendBatch(encodedBatch);
-      didWork = true;
-    }
-
-    /* A pending sync()'s heartbeat, sent from here rather than by the caller
-       because this is the only place that knows everything queued ahead of it
-       has gone out. Every queue and backlog being empty is that condition; the
-       ack it draws is then evidence for all of it.
-
-       An offline worker holds its data, so a queue stays non-empty and no
-       heartbeat is sent - the waiting sync() times out, which is the honest
-       answer while there is no broker to have processed anything. */
-    if (isOnline && controlBacklog.empty() && dataBacklog.empty() && m_controlQueue.empty() && m_outboundQueue.empty() && m_encodedQueue.empty()) {
-      std::unique_lock<std::mutex> syncLock(m_syncMutex);
-      if (m_syncRequested) {
-        m_syncRequested = false;
-        syncLock.unlock();
-        sendHeartbeat(socket);
-        lastHeartbeat = std::chrono::steady_clock::now();
-        syncLock.lock();
-        m_syncTarget = m_heartbeatsSent;
-        syncLock.unlock();
-        m_syncCv.notify_all();
-      }
-    }
-
-    auto now = std::chrono::steady_clock::now();
-    if (now - lastHeartbeat > heartbeatInterval) {
-      sendHeartbeat(socket);
-      lastHeartbeat = now;
-    }
-
-    /* ZeroMQ reports neither of these: a connect succeeds with nobody there, and
-       a ROUTER silently ignores a second peer with an id it already has. */
-    if (awaitingFirstAnswer && now - lastRxTime > NO_ANSWER_HINT_DELAY) {
-      awaitingFirstAnswer = false;
-      Logger::Log(Logger::Warning, "Client '" + m_config.clientId + "' has had no answer from " + m_config.address +
-                                       " - either no broker is reachable there, or another client is already connected with the same client id. "
-                                       "Still trying.");
-    }
-
-    if (isOnline && (now - lastRxTime > serverTimeout)) {
-      Logger::Log(Logger::Error, "Server timed out! Switching to OFFLINE.");
-      isOnline = false;
-      if (m_statusCallback) {
-        m_statusCallback(false);
-      }
-    }
+    checkLiveness(socket, link);
   }
 
   // Final drain so control messages queued during shutdown (DISCONNECT from
@@ -529,15 +299,121 @@ void ZmqWorker::runLoop() {
   // it the broker only notices the disconnect via its zombie timeout. Retried
   // briefly for the same reason the loop retries, then abandoned - shutdown
   // must not block on a broker that is not reading.
-  m_controlQueue.drainTo(batch);
-  for (Envelope& queued : batch) {
-    controlBacklog.push_back(std::move(queued));
-  }
-  for (int attempt = 0; attempt < 100 && !flushControl(); ++attempt) {
+  for (int attempt = 0; attempt < 100 && !m_backlog.pumpControl(pipe); ++attempt) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 
   socket.close();
+}
+
+ZmqWorker::LinkState ZmqWorker::initialLinkState() const {
+  // Heartbeat cadence and offline detection come from the connection config;
+  // non-positive values fall back to the defaults. The silence window must
+  // exceed the heartbeat interval or the connection would flap offline
+  // between heartbeats - correct such configs upward rather than honor them.
+  LinkState link;
+  link.heartbeatInterval = std::chrono::milliseconds(m_config.keepAliveTime > 0 ? m_config.keepAliveTime : 3000);
+  link.serverTimeout = std::chrono::milliseconds(m_config.keepAliveTimeout > 0 ? m_config.keepAliveTimeout : 10000);
+  if (link.serverTimeout <= link.heartbeatInterval) {
+    link.serverTimeout = link.heartbeatInterval * 3;
+    Logger::Log(Logger::Warning, "keepAliveTimeout <= keepAliveTime; raising the timeout to " + std::to_string(link.serverTimeout.count()) + " ms");
+  }
+
+  link.lastReceived = std::chrono::steady_clock::now();
+  link.lastHeartbeat = link.lastReceived - link.heartbeatInterval;  // due at once
+  return link;
+}
+
+bool ZmqWorker::receive(zmq::socket_t& socket, LinkState& link, Envelope& inbound) {
+  // DEALER never carries the routing-id frame, so the first frame is the
+  // header - Wire::recv reads it plus any payload continuation frame.
+  if (!Wire::recv(socket, inbound, zmq::recv_flags::none)) {
+    return false;
+  }
+  link.lastReceived = std::chrono::steady_clock::now();
+
+  const std::string& key = inbound.header.handler_key();
+  const bool isAck = key == Keys::HEARTBEAT_ACK;
+
+  // Before the status callback below, which is what makes the client send
+  // its subscriptions: the broker is identified before anything it routes
+  // can come back (see WorkerInterface::brokerId).
+  if (isAck || key == Keys::RESET) {
+    noteBrokerId(inbound.header.sender_id());
+  }
+
+  if (!link.isOnline) {
+    link.isOnline = true;
+    link.isAwaitingFirstAnswer = false;
+    reportStatus(true);
+  }
+
+  if (isAck) {
+    // Liveness, noted above, and the evidence sync() waits on: the Nth ack
+    // answers the Nth heartbeat.
+    {
+      std::lock_guard<std::mutex> syncLock(m_syncMutex);
+      m_acksReceived++;
+    }
+    m_syncCv.notify_all();
+  } else {
+    deliver(inbound);
+  }
+  return true;
+}
+
+void ZmqWorker::deliver(Envelope& inbound) {
+  if (m_pInboundQueue) {
+    // Single timed attempt: if the consumer can't keep up, drop -
+    // delivery is best-effort everywhere else in the stack too.
+    (void)m_pInboundQueue->push(std::move(inbound), QUEUE_WAIT);
+  } else if (m_messageCallback) {
+    m_messageCallback(inbound);
+  }
+}
+
+void ZmqWorker::answerSync(zmq::socket_t& socket, LinkState& link) {
+  std::unique_lock<std::mutex> lock(m_syncMutex);
+  if (!m_syncRequested) {
+    return;
+  }
+  m_syncRequested = false;
+  lock.unlock();
+  sendHeartbeat(socket);
+  link.lastHeartbeat = std::chrono::steady_clock::now();
+  lock.lock();
+  m_syncTarget = m_heartbeatsSent;
+  lock.unlock();
+  m_syncCv.notify_all();
+}
+
+void ZmqWorker::checkLiveness(zmq::socket_t& socket, LinkState& link) {
+  const auto now = std::chrono::steady_clock::now();
+  if (now - link.lastHeartbeat > link.heartbeatInterval) {
+    sendHeartbeat(socket);
+    link.lastHeartbeat = now;
+  }
+
+  /* ZeroMQ reports neither of these: a connect succeeds with nobody there, and
+     a ROUTER silently ignores a second peer with an id it already has. */
+  if (link.isAwaitingFirstAnswer && now - link.lastReceived > NO_ANSWER_HINT_DELAY) {
+    link.isAwaitingFirstAnswer = false;
+    Logger::Log(Logger::Warning, "Client '" + m_config.clientId + "' has had no answer from " + m_config.address +
+                                     " - either no broker is reachable there, or another client is already connected with the same client id. "
+                                     "Still trying.");
+  }
+
+  if (link.isOnline && now - link.lastReceived > link.serverTimeout) {
+    Logger::Log(Logger::Error, "Server timed out! Switching to OFFLINE.");
+    link.isOnline = false;
+    reportStatus(false);
+  }
+}
+
+void ZmqWorker::reportStatus(bool isOnline) {
+  if (m_statusCallback) {
+    m_statusCallback(isOnline);
+  }
 }
 
 void ZmqWorker::sendHeartbeat(zmq::socket_t& socket) {
