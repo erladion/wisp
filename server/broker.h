@@ -101,15 +101,6 @@ struct PeerLink {
   std::string address;
   std::string linkId;
   std::unique_ptr<ZmqWorker> worker;
-  /* Cleared when the remote sends __UNLINK__, which stops this broker flooding
-     to it at once - the remote has left the cluster and anything more would
-     cross a mesh boundary.
-
-     Shared and atomic because the link's own worker thread clears it from the
-     message callback while the broker thread reads it per flood. The link is
-     not torn down there: removePeer() joins that very thread, and discovery
-     will retire the entry when the beacons stop anyway. */
-  std::shared_ptr<std::atomic<bool>> active;
   std::shared_ptr<LinkInbox> inbox;
   InterestEdge edge;
   // Not yet told anything; the broker thread does that when it next looks.
@@ -257,7 +248,13 @@ private:
      so the only way to end them promptly is to say so. Without it they linger
      until the remote misses enough beacons, carrying traffic across the mesh
      boundary the whole time. */
-  void unlinkInboundPeers(zmq::socket_t& socket);
+  void unlinkInboundPeers(zmq::socket_t& socket, const std::string& leftCluster);
+
+  /* Whether to ignore a message because its sender is a link told to unlink.
+
+     Without this the link's next heartbeat, coming from a session just
+     forgotten, would draw a RESET - and the remote would subscribe again. */
+  bool refuseUnlinked(zmq::socket_t& socket, const broker::MessageHeader& header, const std::string& senderId);
 
   /* Whether `topic` may be added to `clientId`'s subscriptions.
 
@@ -333,6 +330,9 @@ private:
 
   // Peers that dialed this broker, by client id.
   std::unordered_map<std::string, InboundLink> m_inboundLinks;
+
+  // Links told to unlink, by client id, with the cluster they were left in.
+  std::unordered_map<std::string, std::string> m_unlinkedPeers;
 
   // Set by other threads when some dialed link has news for the broker thread.
   std::atomic<bool> m_linkNews;

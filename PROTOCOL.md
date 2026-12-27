@@ -292,8 +292,12 @@ A running broker leaves its mesh and joins another when it receives
 once. The links dialed *by* old-mesh peers are ordinary client sessions it
 cannot reach into, so it sends each of them an `__UNLINK__` and forgets them;
 they stop flooding to it immediately, and the swap converges without waiting on
-discovery. A peer too old to know the key falls back to its beacon timeout, so a
-mixed mesh still converges — just at the old pace.
+discovery. Until it returns to that cluster it ignores those links, apart from
+acknowledging their heartbeats: answering one with `__RESET__` would have the
+peer subscribe again. Once it is back, that `__RESET__` is what resumes them. A
+link that sends `__CONNECT__` was dialed anew and is accepted at once. A peer too
+old to know the key falls back to its beacon timeout, so a mixed mesh still
+converges — just at the old pace.
 
 ## Inspector tap
 

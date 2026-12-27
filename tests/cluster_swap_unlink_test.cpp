@@ -149,6 +149,78 @@ TEST_F(ClusterSwapUnlinkTest, LeavingAClusterStopsInboundPeerTrafficWithoutWaiti
   subscriber.stop();
 }
 
+/* Unlinking has to hold in both directions for as long as the broker is away,
+   and end when it returns.
+
+   The window spans more than one of the link's 3 s heartbeats, since those are
+   what used to bring half of the link back. */
+TEST_F(ClusterSwapUnlinkTest, AnUnlinkedPeerStaysUnlinkedUntilTheBrokerReturns) {
+  m_pStayer->connectToPeer(kLeaver);
+
+  const auto start = [](const std::string& address, const std::string& id, SafeQueue<Envelope>& inbound) {
+    ConnectionConfig config;
+    config.address = address;
+    config.clientId = id;
+    auto worker = std::make_unique<ZmqWorker>(config, &inbound, nullptr);
+    worker->start();
+    return worker;
+  };
+  SafeQueue<Envelope> leaverInbound;
+  SafeQueue<Envelope> stayerInbound;
+  auto leaverClient = start(kLeaver, "unlink-leaver-client", leaverInbound);
+  auto stayerClient = start(kStayer, "unlink-stayer-client", stayerInbound);
+  TestSupport::subscribe(*leaverClient, "unlink-leaver-client", kTopic);
+  TestSupport::subscribe(*stayerClient, "unlink-stayer-client", kTopic);
+  ASSERT_TRUE(leaverClient->sync(3000ms));
+  ASSERT_TRUE(stayerClient->sync(3000ms));
+
+  // A client is never sent its own messages, so whatever arrives crossed.
+  const auto crosses = [](ZmqWorker& from, const std::string& id, SafeQueue<Envelope>& to) {
+    Envelope env;
+    env.header.set_handler_key(kTopic);
+    env.header.set_sender_id(id);
+    env.header.set_topic(kTopic);
+    env.payload = "x";
+    from.writeMessage(std::move(env));
+    Envelope received;
+    return popWithTimeout(to, received, 100ms);
+  };
+  const auto leaverToStayer = [&] { return crosses(*leaverClient, "unlink-leaver-client", stayerInbound); };
+  const auto stayerToLeaver = [&] { return crosses(*stayerClient, "unlink-stayer-client", leaverInbound); };
+  const auto swapTo = [&](const std::string& cluster) {
+    Envelope swap = Wire::makeControl(Keys::SET_CLUSTER, "unlink-leaver-client");
+    swap.payload = cluster;
+    leaverClient->writeControlMessage(std::move(swap));
+    return leaverClient->sync(3000ms);
+  };
+
+  ASSERT_TRUE(waitFor(leaverToStayer, 5000ms));
+  ASSERT_TRUE(waitFor(stayerToLeaver, 5000ms));
+
+  ASSERT_TRUE(swapTo("green"));
+  std::this_thread::sleep_for(500ms);
+  Envelope inFlight;
+  while (leaverInbound.try_pop(inFlight) || stayerInbound.try_pop(inFlight)) {
+  }
+
+  int fromLeaver = 0;
+  int fromStayer = 0;
+  const auto deadline = std::chrono::steady_clock::now() + 7s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    fromLeaver += leaverToStayer() ? 1 : 0;
+    fromStayer += stayerToLeaver() ? 1 : 0;
+  }
+  EXPECT_EQ(fromLeaver, 0) << "the broker that left kept sending to its old peer";
+  EXPECT_EQ(fromStayer, 0) << "the old peer kept sending to the broker that left";
+
+  ASSERT_TRUE(swapTo("blue"));
+  EXPECT_TRUE(waitFor(leaverToStayer, 8000ms)) << "the link never resumed towards the peer";
+  EXPECT_TRUE(waitFor(stayerToLeaver, 8000ms)) << "the link never resumed towards the broker that returned";
+
+  leaverClient->stop();
+  stayerClient->stop();
+}
+
 // The derived timeout is what keeps the two from drifting apart: a peer must
 // survive several missed beacons, never be dropped between two of them.
 TEST(DiscoveryTimingTest, PeerTimeoutIsAMultipleOfTheBeaconInterval) {

@@ -466,6 +466,12 @@ void Broker::processMessage(zmq::socket_t& socket,
                                zmq::message_t& payload,
                                const std::string& senderId,
                                bool isFromPeer) {
+  // Ahead of the dedup, or a message refused here would also be refused when it
+  // arrives by a route that still counts.
+  if (!isFromPeer && refuseUnlinked(socket, header, senderId)) {
+    return;
+  }
+
   // Stamp identity up front (fresh messages only; forwarded ones keep their
   // origin uuid, which loop detection relies on) so the header is final before
   // we serialize it exactly once - reused by the inspector tap here and by
@@ -611,10 +617,11 @@ bool Broker::handleClientMessage(zmq::socket_t& socket, const broker::MessageHea
       Logger::Log(Logger::Warning, "SET_CLUSTER from " + senderId + " ignored: discovery is not active");
     } else if (newCluster != m_clusterName) {
       Logger::Log(Logger::Info, "Switching cluster '" + m_clusterName + "' -> '" + newCluster + "' (requested by " + senderId + ")");
+      const std::string previousCluster = m_clusterName;
       m_clusterName = newCluster;
       // Links this broker dialed are dropped by discovery; the ones dialed by
       // others have to be told, or they keep sending across the boundary.
-      unlinkInboundPeers(socket);
+      unlinkInboundPeers(socket, previousCluster);
       m_discovery->setCluster(newCluster);
     }
     return true;  // Never broadcast; the swap is local to this broker
@@ -704,9 +711,6 @@ void Broker::forwardToPeers(const std::string& topic, const std::string& headerB
 
   std::lock_guard<std::mutex> lock(m_peersMutex);
   for (auto& [key, peer] : m_peers) {
-    if (!peer.active->load(std::memory_order_relaxed)) {
-      continue;  // told to unlink; see PeerLink::active
-    }
     if (peer.edge.advertises && peer.edge.heard.count(topic) == 0 && peer.edge.heard.count(wildcardTopic) == 0) {
       continue;
     }
@@ -930,25 +934,26 @@ void Broker::addPeer(const std::string& key, const std::string& peerAddress) {
 
     // `mutable` so the throttle below can be updated; one instance per link, and
     // a link's callback only ever runs on its own worker thread.
-    auto active = std::make_shared<std::atomic<bool>>(true);
     auto inbox = std::make_shared<LinkInbox>();
-    worker->setMessageCallback([this, linkId = config.clientId, wakeSocket, active, inbox, dropThrottle = LogThrottle()](const Envelope& env) mutable {
+    worker->setMessageCallback([this, linkId = config.clientId, wakeSocket, inbox, dropThrottle = LogThrottle()](const Envelope& env) mutable {
       const auto wakeBroker = [&wakeSocket] {
         zmq::message_t ping;
         (void)wakeSocket->send(ping, zmq::send_flags::dontwait);
       };
 
-      /* The remote has left the cluster and wants no more traffic. Marked
-         rather than torn down: removePeer() joins this very thread, and
-         discovery retires the entry once the beacons stop. */
+      // All three are left for the broker thread, which owns the interest state.
+
+      /* The remote has left the cluster, so nothing is wanted there. The link
+         stays up: discovery retires it once the beacons stop, and a remote that
+         comes back sends a RESET, which starts the session afresh. */
       if (env.header.handler_key() == Keys::UNLINK) {
-        if (active->exchange(false)) {
-          Logger::Log(Logger::Info, "Peer link '" + linkId + "' was told to unlink; no longer forwarding to it");
-        }
+        Logger::Log(Logger::Info, "Peer link '" + linkId + "' was told to unlink; no longer forwarding to it");
+        inbox->noteInterest(env.header.sender_id(), Interest::Kind::Snapshot, {});
+        m_linkNews = true;
+        wakeBroker();
         return;
       }
 
-      // Both are left for the broker thread, which owns the interest state.
       if (env.header.handler_key() == Keys::RESET) {
         inbox->noteReset(env.header.sender_id());
         m_linkNews = true;
@@ -1017,7 +1022,6 @@ void Broker::addPeer(const std::string& key, const std::string& peerAddress) {
       peer.address = peerAddress;
       peer.linkId = config.clientId;
       peer.worker = std::move(worker);
-      peer.active = active;
       peer.inbox = inbox;
       m_peers.emplace(key, std::move(peer));
     }
@@ -1067,7 +1071,13 @@ void Broker::removeClient(std::string clientId, const std::string& reason) {
   m_clients.erase(clientId);
 }
 
-void Broker::unlinkInboundPeers(zmq::socket_t& socket) {
+void Broker::unlinkInboundPeers(zmq::socket_t& socket, const std::string& leftCluster) {
+  // Links left behind in the cluster now being joined may resume: with no
+  // session here, their next heartbeat draws the RESET that restarts them.
+  for (auto it = m_unlinkedPeers.begin(); it != m_unlinkedPeers.end();) {
+    it = it->second == m_clusterName ? m_unlinkedPeers.erase(it) : std::next(it);
+  }
+
   // Collected first: removing a client mutates the very map being walked.
   std::vector<std::string> inboundLinks;
   for (const auto& [clientId, state] : m_clients) {
@@ -1082,10 +1092,32 @@ void Broker::unlinkInboundPeers(zmq::socket_t& socket) {
     // Forgotten here as well, so nothing more is delivered to a link that is
     // about to go away even if the remote is too old to understand __UNLINK__.
     removeClient(clientId, "cluster swap");
+    m_unlinkedPeers[clientId] = leftCluster;
   }
   if (!inboundLinks.empty()) {
     Logger::Log(Logger::Info, "Told " + std::to_string(inboundLinks.size()) + " inbound peer link(s) to unlink after the cluster swap");
   }
+}
+
+bool Broker::refuseUnlinked(zmq::socket_t& socket, const broker::MessageHeader& header, const std::string& senderId) {
+  auto it = m_unlinkedPeers.find(senderId);
+  if (it == m_unlinkedPeers.end()) {
+    return false;
+  }
+
+  // CONNECT is only sent by a link that was just dialed, so the remote wants
+  // this broker as it is now. DISCONNECT means the old link is gone.
+  const std::string& key = header.handler_key();
+  if (key == Keys::CONNECT || key == Keys::DISCONNECT) {
+    m_unlinkedPeers.erase(it);
+    return false;
+  }
+
+  // Answered so the remote does not report a broker that is up as lost.
+  if (key == Keys::HEARTBEAT) {
+    Wire::sendTo(socket, senderId, Wire::encodeHeader(Wire::makeControlHeader(Keys::HEARTBEAT_ACK, m_brokerId)), std::string());
+  }
+  return true;
 }
 
 int Broker::interestDistance(const std::string& topic, const std::string& exceptTag) const {
