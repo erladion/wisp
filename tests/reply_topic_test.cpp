@@ -245,6 +245,33 @@ TEST_F(ReplyTopicTest, AHandlerCanIssueItsOwnRequest) {
   ConnectionManager::shutdown();
 }
 
+// The broker drops both of these without a word, so the client has to object.
+TEST_F(ReplyTopicTest, RefusesTopicsTheBrokerWouldIgnore) {
+  const std::string tooLong(MAX_TOPIC_LENGTH_BYTES + 1, 'x');
+  const auto ignore = [](const std::string&) {};
+
+  // Before init() too, where registrations are only queued.
+  EXPECT_FALSE(ConnectionManager::registerCallback(tooLong, ignore));
+  EXPECT_FALSE(ConnectionManager::registerCallback("", ignore));
+
+  startBroker();
+  connectClient("topic-rules");
+  EXPECT_FALSE(ConnectionManager::registerCallback(tooLong, ignore));
+  EXPECT_FALSE(ConnectionManager::registerCallback("", [] {}));
+  EXPECT_TRUE(ConnectionManager::registerCallback(std::string(MAX_TOPIC_LENGTH_BYTES, 'x'), ignore));
+  EXPECT_TRUE(ConnectionManager::registerCallback(Keys::SYS_STATS, ignore));
+
+  EXPECT_FALSE(ConnectionManager::sendMessage("__foo", std::string("x")));
+  EXPECT_FALSE(ConnectionManager::sendMessage("__foo", 42));
+  EXPECT_FALSE(ConnectionManager::sendMessage("__foo", std::string("x"), ConnectionManager::makeReplyTopic(kRequestTopic)));
+  std::string response;
+  EXPECT_EQ(ConnectionManager::tryRequest("__foo", "x", response, 5000), RequestResult::InvalidTopic);
+
+  // Control keys a client may send, and lookalikes, still go out.
+  EXPECT_TRUE(ConnectionManager::sendMessage(Keys::SET_CLUSTER, std::string("blue")));
+  EXPECT_TRUE(ConnectionManager::sendMessage("_foo", std::string("x")));
+}
+
 // A reply addressed into the reserved namespace would be dropped by the broker
 // rather than routed, so the caller is told here instead of waiting forever.
 TEST_F(ReplyTopicTest, RefusesAnUnroutableReplyTopic) {

@@ -2,6 +2,7 @@
 #include "beacon.h"
 #include "connectionmanager.h"
 #include "logger.h"
+#include "topicrules.h"
 
 #include <cstring>
 #include <string>
@@ -41,6 +42,14 @@ int guard(Body&& body) {
   } catch (...) {
     return fail(ERROR_GENERIC, "unknown exception");
   }
+}
+
+// For a send refused although its arguments were fine.
+int failSend() {
+  if (!ConnectionManager::isInitialized()) {
+    return fail(ERROR_NO_CONNECTION, "initConnection has not been called");
+  }
+  return fail(ERROR_SEND_FAILED, "the send queue is full - the broker is offline, or slower than this client sends");
 }
 
 }  // namespace
@@ -105,8 +114,12 @@ int sendMessage(const char* topic, const char* text) {
   }
 
   return guard([&] {
+    const std::string error = TopicRules::publishError(topic);
+    if (!error.empty()) {
+      return fail(ERROR_INVALID_ARGS, error);
+    }
     if (!ConnectionManager::sendMessage(topic, text)) {
-      return fail(ERROR_NO_CONNECTION, "no active connection");
+      return failSend();
     }
     return ok();
   });
@@ -118,8 +131,12 @@ int sendData(const char* topic, const char* data, int len) {
   }
 
   return guard([&] {
+    const std::string error = TopicRules::publishError(topic);
+    if (!error.empty()) {
+      return fail(ERROR_INVALID_ARGS, error);
+    }
     if (!ConnectionManager::sendDataRaw(topic, data, len)) {
-      return fail(ERROR_NO_CONNECTION, "no active connection");
+      return failSend();
     }
     return ok();
   });
@@ -131,14 +148,15 @@ int sendDataWithReply(const char* topic, const char* data, int len, const char* 
   }
 
   return guard([&] {
-    // The reply-topic rules (non-empty, not reserved, within the length limit)
-    // are enforced by the C++ side; it logs the reason, and refusing here would
-    // mean stating them twice.
+    std::string error = TopicRules::publishError(topic);
+    if (error.empty()) {
+      error = TopicRules::replyTopicError(replyTopic);
+    }
+    if (!error.empty()) {
+      return fail(ERROR_INVALID_ARGS, error);
+    }
     if (!ConnectionManager::sendMessage(topic, std::string(data, len), replyTopic)) {
-      if (!ConnectionManager::isInitialized()) {
-        return fail(ERROR_NO_CONNECTION, "no active connection");
-      }
-      return fail(ERROR_INVALID_ARGS, "reply topic must be 1-512 bytes and outside the reserved __KEY__ namespace");
+      return failSend();
     }
     return ok();
   });
@@ -173,7 +191,7 @@ int setCluster(const char* name) {
 
   return guard([&] {
     if (!ConnectionManager::setCluster(name)) {
-      return fail(ERROR_NO_CONNECTION, "no active connection");
+      return failSend();
     }
     return ok();
   });
@@ -185,8 +203,14 @@ int replyToSender(const char* data, int len) {
   }
 
   return guard([&] {
+    if (!ConnectionManager::isInitialized()) {
+      return failSend();
+    }
+    if (!ConnectionManager::isHandlingRequest()) {
+      return fail(ERROR_INVALID_ARGS, "not inside a callback for a message that asked for a reply");
+    }
     if (!ConnectionManager::replyToSender(std::string(data, len))) {
-      return fail(ERROR_NO_CONNECTION, "no active connection (or not inside a request handler)");
+      return failSend();
     }
     return ok();
   });
@@ -198,14 +222,27 @@ int sendRequest(const char* topic, const char* payload, int payloadLen, char* ou
   }
 
   return guard([&] {
+    const std::string error = TopicRules::publishError(topic);
+    if (!error.empty()) {
+      return fail(ERROR_INVALID_ARGS, error);
+    }
     // Fail fast instead of letting a doomed request run out its timeout.
     if (!ConnectionManager::isConnected()) {
       return fail(ERROR_NO_CONNECTION, "not connected to a broker");
     }
 
     std::string response;
-    if (!ConnectionManager::sendRequest(topic, std::string(payload, payloadLen), response, timeoutMs)) {
-      return fail(ERROR_TIMEOUT, "no reply on '" + std::string(topic) + "' within " + std::to_string(timeoutMs) + " ms");
+    switch (ConnectionManager::tryRequest(topic, std::string(payload, payloadLen), response, timeoutMs)) {
+      case RequestResult::Replied:
+        break;
+      case RequestResult::InsideCallback:
+        return fail(ERROR_INSIDE_CALLBACK, "sendRequest would block the thread that delivers its reply; use sendDataWithReply from a callback");
+      case RequestResult::TimedOut:
+        return fail(ERROR_TIMEOUT, "no reply on '" + std::string(topic) + "' within " + std::to_string(timeoutMs) + " ms");
+      case RequestResult::NotInitialized:
+      case RequestResult::InvalidTopic:  // ruled out above
+      case RequestResult::QueueFull:
+        return failSend();
     }
 
     if (static_cast<int>(response.size()) > outBufferCap) {
@@ -221,17 +258,21 @@ int sendRequest(const char* topic, const char* payload, int payloadLen, char* ou
   });
 }
 
-void registerCallback(const char* topic, Message_Callback callback, void* userData) {
-  registerCallbackScoped(topic, callback, userData, WISP_ORIGIN_ANY);
+int registerCallback(const char* topic, Message_Callback callback, void* userData) {
+  return registerCallbackScoped(topic, callback, userData, WISP_ORIGIN_ANY);
 }
 
-void registerCallbackScoped(const char* topic, Message_Callback callback, void* userData, int scope) {
+int registerCallbackScoped(const char* topic, Message_Callback callback, void* userData, int scope) {
   if (!topic || !callback) {
-    fail(ERROR_INVALID_ARGS, "topic and callback must be non-null");
-    return;
+    return fail(ERROR_INVALID_ARGS, "topic and callback must be non-null");
   }
 
-  (void)guard([&] {
+  return guard([&] {
+    const std::string error = TopicRules::subscribeError(topic);
+    if (!error.empty()) {
+      return fail(ERROR_INVALID_ARGS, error);
+    }
+
     // Read through the wire decoder so a 0, or bits this build does not know,
     // widen to Any exactly as they do coming off a socket.
     const char scopeByte = static_cast<char>(static_cast<unsigned>(scope) & 0xffu);
@@ -251,13 +292,12 @@ static_assert(int(WISP_LOG_DEBUG) == int(Logger::Debug) && int(WISP_LOG_INFO) ==
                   int(WISP_LOG_ERROR) == int(Logger::Error),
               "Wisp_Log_Level must mirror Logger::Level - setLogLevel and the handler pass values through numerically");
 
-void setLogLevel(int level) {
+int setLogLevel(int level) {
   if (level < WISP_LOG_DEBUG || level > WISP_LOG_ERROR) {
-    fail(ERROR_INVALID_ARGS, "level must be between WISP_LOG_DEBUG (0) and WISP_LOG_ERROR (3)");
-    return;
+    return fail(ERROR_INVALID_ARGS, "level must be between WISP_LOG_DEBUG (0) and WISP_LOG_ERROR (3)");
   }
   Logger::setMinLevel(static_cast<Logger::Level>(level));
-  ok();
+  return ok();
 }
 
 void setLogHandler(Log_Callback callback, void* userData) {
@@ -271,13 +311,12 @@ void setLogHandler(Log_Callback callback, void* userData) {
   ok();
 }
 
-void unregisterCallback(const char* topic, void* userData) {
+int unregisterCallback(const char* topic, void* userData) {
   if (!topic) {
-    fail(ERROR_INVALID_ARGS, "topic must be non-null");
-    return;
+    return fail(ERROR_INVALID_ARGS, "topic must be non-null");
   }
 
-  (void)guard([&] {
+  return guard([&] {
     ConnectionManager::unregisterCallback(topic, userData);
     return ok();
   });

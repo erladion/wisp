@@ -239,6 +239,16 @@ bool decodePayload(const std::string& raw, T& out) {
 
 }  // namespace Detail
 
+// How a request ended; see ConnectionManager::tryRequest.
+enum class RequestResult {
+  Replied,
+  NotInitialized,
+  InsideCallback,  // refused: it would block the thread that delivers the reply
+  InvalidTopic,
+  QueueFull,
+  TimedOut,
+};
+
 class ConnectionManager {
 public:
   static void init(const ConnectionConfig& config);
@@ -280,6 +290,9 @@ public:
      callbacks. */
   static bool flush(int timeoutMs);
 
+  /* Queue a message for the broker. False if it was not queued: init() has not
+     been called, the queue is full, or `key` is in the reserved __KEY__
+     namespace, which a broker drops. */
   static bool sendMessage(const std::string& key, const std::string& message);
   static bool sendData(const std::string& key, const std::string_view& data);
   static bool sendDataRaw(const std::string& key, const char* data, int len);
@@ -355,12 +368,15 @@ public:
 
      Against a broker predating scopes, both the union sent and the filter fall
      back to Origin::Any: an unrecognized subscription is widened, never
-     dropped. */
+     dropped.
+
+     False, registering nothing, if `key` is empty or longer than
+     MAX_TOPIC_LENGTH_BYTES: a broker ignores such a subscription. */
   template <typename Callable, typename BaseT = typename std::decay<typename CallableTraits<Callable>::ArgType>::type>
-  static void registerCallback(const std::string& key, Callable func, void* instance = nullptr, Origin scope = Origin::Any) {
+  static bool registerCallback(const std::string& key, Callable func, void* instance = nullptr, Origin scope = Origin::Any) {
     // mutable so a `mutable` user callable (whose operator() is non-const) can
     // be invoked through the copy captured here.
-    registerInternal(
+    return registerInternal(
         key,
         [func, key](const std::string& raw) mutable {
           BaseT value;
@@ -374,22 +390,22 @@ public:
   }
 
   template <typename ClassType, typename ArgType>
-  static void registerCallback(const std::string& key, void (ClassType::*method)(ArgType), ClassType* instance, Origin scope = Origin::Any) {
-    registerCallback(
+  static bool registerCallback(const std::string& key, void (ClassType::*method)(ArgType), ClassType* instance, Origin scope = Origin::Any) {
+    return registerCallback(
         key, [instance, method](ArgType arg) { (instance->*method)(std::forward<ArgType>(arg)); }, instance, scope);
   }
 
   template <typename ClassType>
-  static void registerCallback(const std::string& key, void (ClassType::*method)(), ClassType* instance, Origin scope = Origin::Any) {
-    registerCallback(
+  static bool registerCallback(const std::string& key, void (ClassType::*method)(), ClassType* instance, Origin scope = Origin::Any) {
+    return registerCallback(
         key, [instance, method]() { (instance->*method)(); }, instance, scope);
   }
 
   // Callables that take no argument, including plain function pointers - a
   // std::function<void()> accepts those too, so a separate void(*)() overload
   // would only make a captureless `[]{}` ambiguous between the two.
-  static void registerCallback(const std::string& key, std::function<void()> callback, void* instance = nullptr, Origin scope = Origin::Any) {
-    registerInternal(
+  static bool registerCallback(const std::string& key, std::function<void()> callback, void* instance = nullptr, Origin scope = Origin::Any) {
+    return registerInternal(
         key,
         [callback](const std::string& /* ignored */) {
           if (callback) {
@@ -399,7 +415,7 @@ public:
         instance, scope);
   }
 
-  static void registerCallback(const std::string& key, MessageCallback cb, Origin scope = Origin::Any);
+  static bool registerCallback(const std::string& key, MessageCallback cb, Origin scope = Origin::Any);
 
   template <typename T>
   static bool tryUnpack(const std::string& raw, T& outMsg) {
@@ -409,6 +425,9 @@ public:
   static void unregisterCallback(const std::string& key, void* instance);
 
   static bool sendRequest(const std::string& requestTopic, const std::string& payload, std::string& outResponse, int timeoutMs = 5000);
+
+  // The same, saying why there is no reply.
+  static RequestResult tryRequest(const std::string& requestTopic, const std::string& payload, std::string& outResponse, int timeoutMs = 5000);
 
   /* The same, encoding the request and decoding the reply by the rules in
      Detail::encodePayload / decodePayload - so a request travels exactly as the
@@ -430,6 +449,10 @@ public:
 
   static bool replyToSender(const std::string& data);
 
+  // Whether the calling thread is in a callback for a message that asked for a
+  // reply, which is when replyToSender() has somewhere to send one.
+  static bool isHandlingRequest();
+
   // Same encoding rules as sendMessage above; the reply addressing is stamped
   // on by sendReplyEnvelope, which owns the thread-local request context.
   template <typename T, typename std::enable_if<!std::is_pointer<T>::value && !std::is_array<T>::value, int>::type = 0>
@@ -448,7 +471,7 @@ private:
   void teardown();
 
   void resubscribeAll();
-  static void registerInternal(const std::string& key, MessageCallback callback, void* instance, Origin scope);
+  static bool registerInternal(const std::string& key, MessageCallback callback, void* instance, Origin scope);
 
   // Snapshot of s_instance taken under s_initMutex. Callers keep the returned
   // shared_ptr alive for the duration of their work, so a concurrent

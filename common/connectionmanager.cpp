@@ -9,6 +9,7 @@
 #include "wireframe.h"
 #include "workerinterface.h"
 #include "messagekeys.h"
+#include "topicrules.h"
 #include "uuidhelper.h"
 #include "zmqworker.h"
 
@@ -145,16 +146,26 @@ bool ConnectionManager::flush(int timeoutMs) {
 }
 
 bool ConnectionManager::sendRequest(const std::string& requestTopic, const std::string& payload, std::string& outResponse, int timeoutMs) {
+  return tryRequest(requestTopic, payload, outResponse, timeoutMs) == RequestResult::Replied;
+}
+
+RequestResult ConnectionManager::tryRequest(const std::string& requestTopic, const std::string& payload, std::string& outResponse, int timeoutMs) {
   std::shared_ptr<ConnectionManager> self = getInstance();
   if (!self) {
-    return false;
+    return RequestResult::NotInitialized;
+  }
+
+  const std::string topicError = TopicRules::publishError(requestTopic);
+  if (!topicError.empty()) {
+    Logger::Log(Logger::Error, "sendRequest: " + topicError);
+    return RequestResult::InvalidTopic;
   }
 
   // Replies are dispatched by the processing thread; blocking it here would
   // deadlock until the timeout, so refuse outright.
   if (std::this_thread::get_id() == self->m_processingThread.get_id()) {
     Logger::Log(Logger::Error, "sendRequest() called from inside a message callback - it would deadlock waiting for its own reply. Request from another thread instead.");
-    return false;
+    return RequestResult::InsideCallback;
   }
 
   auto promise = std::make_shared<std::promise<std::string>>();
@@ -190,20 +201,20 @@ bool ConnectionManager::sendRequest(const std::string& requestTopic, const std::
   if (!self->sendRawEnvelope(std::move(request))) {
     Logger::Log(Logger::Warning, "sendRequest: could not queue the request for '" + requestTopic + "'");
     self->performUnregistration(replyTopic, tempInstanceKey);
-    return false;
+    return RequestResult::QueueFull;
   }
 
-  bool success = false;
+  RequestResult result = RequestResult::TimedOut;
   if (future.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::ready) {
     outResponse = future.get();
-    success = true;
+    result = RequestResult::Replied;
   } else {
     Logger::Log(Logger::Warning, "Timeout waiting for reply on: " + replyTopic);
   }
 
   self->performUnregistration(replyTopic, tempInstanceKey);
 
-  return success;
+  return result;
 }
 
 ConnectionManager::ConnectionManager(const ConnectionConfig& config)
@@ -289,20 +300,14 @@ bool ConnectionManager::sendEncodedWithReply(const std::string& key, std::string
     return false;
   }
 
-  /* Refused rather than sent: a broker drops __-prefixed keys instead of
-     routing them, so a reply addressed at one would vanish without a word and
-     the caller would sit waiting for it. */
-  if (replyTopic.empty()) {
-    Logger::Log(Logger::Error, "sendMessage: the reply topic is empty - use the two-argument form for a plain publish");
-    return false;
+  // Refused rather than sent: the reply would vanish without a word and the
+  // caller would sit waiting for it.
+  std::string error = TopicRules::publishError(key);
+  if (error.empty()) {
+    error = TopicRules::replyTopicError(replyTopic);
   }
-  if (Keys::isReservedKey(replyTopic)) {
-    Logger::Log(Logger::Error, "sendMessage: reply topic '" + replyTopic + "' is in the reserved __KEY__ namespace, which a broker drops rather than routes");
-    return false;
-  }
-  if (replyTopic.size() > MAX_TOPIC_LENGTH_BYTES) {
-    Logger::Log(Logger::Error, "sendMessage: reply topic is " + std::to_string(replyTopic.size()) + " bytes, over the broker's " +
-                                   std::to_string(MAX_TOPIC_LENGTH_BYTES) + "-byte limit - the subscription would be rejected");
+  if (!error.empty()) {
+    Logger::Log(Logger::Error, "sendMessage: " + error);
     return false;
   }
 
@@ -350,8 +355,8 @@ bool ConnectionManager::sendDataRaw(const std::string& key, const char* data, in
   return self->sendDataInternal(key, std::string(data, len));
 }
 
-void ConnectionManager::registerCallback(const std::string& key, MessageCallback callback, Origin scope) {
-  registerInternal(key, callback, nullptr, scope);
+bool ConnectionManager::registerCallback(const std::string& key, MessageCallback callback, Origin scope) {
+  return registerInternal(key, callback, nullptr, scope);
 }
 
 void ConnectionManager::resubscribeAll() {
@@ -363,7 +368,13 @@ void ConnectionManager::resubscribeAll() {
   }
 }
 
-void ConnectionManager::registerInternal(const std::string& key, MessageCallback callback, void* instance, Origin scope) {
+bool ConnectionManager::registerInternal(const std::string& key, MessageCallback callback, void* instance, Origin scope) {
+  const std::string error = TopicRules::subscribeError(key);
+  if (!error.empty()) {
+    Logger::Log(Logger::Error, "registerCallback: " + error);
+    return false;
+  }
+
   std::lock_guard<std::mutex> lock(s_initMutex);
 
   if (s_instance) {
@@ -373,6 +384,7 @@ void ConnectionManager::registerInternal(const std::string& key, MessageCallback
     // If not initialized yet, queue it up safely!
     s_pendingMsgCallbacks.push_back({key, callback, instance, scope});
   }
+  return true;
 }
 
 bool ConnectionManager::sendRawEnvelope(Envelope envelope) {
@@ -388,12 +400,22 @@ bool ConnectionManager::sendRawEnvelope(Envelope envelope) {
 }
 
 bool ConnectionManager::sendDataInternal(const std::string& key, const std::string_view& data) {
+  const std::string error = TopicRules::publishError(key);
+  if (!error.empty()) {
+    Logger::Log(Logger::Error, "sendMessage: " + error);
+    return false;
+  }
+
   Envelope msg;
   msg.header.set_handler_key(key);
   msg.header.set_sender_id(m_clientId);
   msg.header.set_topic(key);
   msg.payload.assign(data.data(), data.size());
   return sendRawEnvelope(std::move(msg));
+}
+
+bool ConnectionManager::isHandlingRequest() {
+  return !t_currentReplyTopic.empty();
 }
 
 bool ConnectionManager::replyToSender(const std::string& data) {

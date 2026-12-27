@@ -61,18 +61,25 @@ public:
 
      `scope` narrows what is captured to messages published on this client's own
      broker or to what the mesh carried in; see
-     ConnectionManager::registerCallback. */
-  void subscribe(const std::string& topic, Origin scope = Origin::Any) {
+     ConnectionManager::registerCallback.
+
+     False if a broker would ignore the topic: it is empty or too long. */
+  bool subscribe(const std::string& topic, Origin scope = Origin::Any) {
     {
       std::lock_guard<std::mutex> lock(m_mutex);
       if (!m_topics.insert(topic).second) {
-        return;
+        return true;
       }
     }
     // Registered outside the lock: the callback below takes m_mutex, and a
     // dispatch already in flight must never find this thread holding it.
-    ConnectionManager::registerCallback(
-        topic, [this, topic](const std::string& payload) { enqueue(topic, payload); }, this, scope);
+    if (ConnectionManager::registerCallback(
+            topic, [this, topic](const std::string& payload) { enqueue(topic, payload); }, this, scope)) {
+      return true;
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_topics.erase(topic);
+    return false;
   }
 
   void unsubscribe(const std::string& topic) {

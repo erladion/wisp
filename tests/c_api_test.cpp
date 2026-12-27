@@ -9,6 +9,7 @@
 
 #include "connectionapi.h"  // the C ABI under test
 
+#include "config.h"
 #include "messagekeys.h"
 #include "safequeue.h"
 #include "uuidhelper.h"
@@ -48,6 +49,15 @@ void recordMessage(const char* /*topic*/, const char* data, int len, void* /*use
 // to its sender - exercises replyToSender() from inside a C callback.
 void echoReply(const char* /*topic*/, const char* data, int len, void* /*userData*/) {
   replyToSender(data, len);
+}
+
+// What sendRequest returned from inside a callback; SUCCESS until it has run.
+std::atomic<int> g_nestedRequestResult{SUCCESS};
+
+void requestFromCallback(const char* /*topic*/, const char* /*data*/, int /*len*/, void* /*userData*/) {
+  char buffer[8];
+  int length = 0;
+  g_nestedRequestResult = sendRequest("c-api-nested", "x", 1, buffer, sizeof(buffer), &length, 5000);
 }
 
 void recordLog(int /*level*/, const char* /*message*/, void* /*userData*/) {
@@ -119,10 +129,15 @@ TEST_F(CApiTest, ArgumentValidationAndNoConnection) {
   EXPECT_EQ(waitForConnection(0), ERROR_NO_CONNECTION);  // never initialized
   EXPECT_EQ(isConnected(), 0);
 
-  // Void entry points with bad args set the error string but must not crash.
-  registerCallback(nullptr, recordMessage, nullptr);
-  unregisterCallback(nullptr, nullptr);
-  setLogLevel(999);  // out of range
+  EXPECT_EQ(registerCallback(nullptr, recordMessage, nullptr), ERROR_INVALID_ARGS);
+  EXPECT_EQ(registerCallback("topic", nullptr, nullptr), ERROR_INVALID_ARGS);
+  EXPECT_EQ(unregisterCallback(nullptr, nullptr), ERROR_INVALID_ARGS);
+  EXPECT_EQ(setLogLevel(999), ERROR_INVALID_ARGS);
+
+  // Registering is allowed this early, and removing nothing is not an error.
+  EXPECT_EQ(registerCallback("topic", recordMessage, nullptr), SUCCESS);
+  EXPECT_EQ(unregisterCallback("topic", nullptr), SUCCESS);
+  EXPECT_EQ(unregisterCallback("topic", nullptr), SUCCESS);
   ASSERT_NE(lastErrorMessage(), nullptr);
 }
 
@@ -135,6 +150,76 @@ TEST_F(CApiTest, WaitTimesOutWithNoBroker) {
   ASSERT_EQ(initConnection(&cfg), SUCCESS);
   EXPECT_EQ(waitForConnection(300), ERROR_TIMEOUT);
   EXPECT_EQ(isConnected(), 0);
+}
+
+TEST_F(CApiTest, TopicsTheBrokerWouldIgnoreAreInvalidArguments) {
+  startBroker();
+  Connection_Config cfg = CONNECTION_CONFIG_DEFAULT;
+  cfg.address = kBrokerAddress.c_str();
+  ASSERT_EQ(initConnection(&cfg), SUCCESS);
+  ASSERT_EQ(waitForConnection(3000), SUCCESS);
+
+  char buffer[8];
+  int length = 0;
+  EXPECT_EQ(sendMessage("__foo", "x"), ERROR_INVALID_ARGS);
+  EXPECT_EQ(sendData("__foo", "x", 1), ERROR_INVALID_ARGS);
+  EXPECT_EQ(sendDataWithReply("__foo", "x", 1, "reply"), ERROR_INVALID_ARGS);
+  EXPECT_EQ(sendDataWithReply("topic", "x", 1, "__foo"), ERROR_INVALID_ARGS);
+  EXPECT_EQ(sendRequest("__foo", "x", 1, buffer, sizeof(buffer), &length, 5000), ERROR_INVALID_ARGS);
+
+  const std::string tooLong(MAX_TOPIC_LENGTH_BYTES + 1, 'x');
+  EXPECT_EQ(registerCallback(tooLong.c_str(), recordMessage, nullptr), ERROR_INVALID_ARGS);
+  EXPECT_EQ(registerCallbackScoped("", recordMessage, nullptr, WISP_ORIGIN_LOCAL), ERROR_INVALID_ARGS);
+  EXPECT_STRNE(lastErrorMessage(), "");
+  EXPECT_EQ(registerCallback("topic", recordMessage, nullptr), SUCCESS);
+  EXPECT_STREQ(lastErrorMessage(), "");
+
+  EXPECT_EQ(replyToSender("x", 1), ERROR_INVALID_ARGS) << "there is no request to reply to here";
+}
+
+// With no broker to drain it the queue fills, which is neither a missing
+// initConnection nor a bad argument.
+TEST_F(CApiTest, AFullSendQueueIsASendFailure) {
+  Connection_Config cfg = CONNECTION_CONFIG_DEFAULT;
+  cfg.address = kBrokerAddress.c_str();  // nothing is listening here
+  ASSERT_EQ(initConnection(&cfg), SUCCESS);
+
+  int result = SUCCESS;
+  for (int i = 0; i < 20000 && result == SUCCESS; ++i) {
+    result = sendMessage("topic", "x");
+  }
+  EXPECT_EQ(result, ERROR_SEND_FAILED);
+  EXPECT_EQ(sendData("topic", "x", 1), ERROR_SEND_FAILED);
+  EXPECT_EQ(sendDataWithReply("topic", "x", 1, "reply"), ERROR_SEND_FAILED);
+}
+
+TEST_F(CApiTest, SendRequestInsideACallbackSaysSo) {
+  startBroker();
+  Connection_Config cfg = CONNECTION_CONFIG_DEFAULT;
+  cfg.address = kBrokerAddress.c_str();
+  ASSERT_EQ(initConnection(&cfg), SUCCESS);
+  ASSERT_EQ(waitForConnection(3000), SUCCESS);
+  g_nestedRequestResult = SUCCESS;
+  registerCallback("c-api-trigger", requestFromCallback, nullptr);
+
+  ConnectionConfig publisherConfig;
+  publisherConfig.address = kBrokerAddress;
+  publisherConfig.clientId = "c-api-trigger-publisher";
+  ZmqWorker publisher(publisherConfig, nullptr, nullptr);
+  publisher.start();
+  TestSupport::waitFor(
+      [&] {
+        Envelope trigger;
+        trigger.header.set_handler_key("c-api-trigger");
+        trigger.header.set_sender_id(publisherConfig.clientId);
+        trigger.header.set_topic("c-api-trigger");
+        publisher.writeMessage(std::move(trigger));
+        return g_nestedRequestResult != SUCCESS;
+      },
+      5000ms, 50ms);
+  EXPECT_EQ(g_nestedRequestResult, ERROR_INSIDE_CALLBACK);
+
+  publisher.stop();
 }
 
 // The happy path: connect, receive a delivered message through a registered

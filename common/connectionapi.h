@@ -17,7 +17,8 @@ typedef enum {
   ERROR_INVALID_ARGS = -3,
   ERROR_SEND_FAILED = -4,
   ERROR_BUFFER_TOO_SMALL = -5,
-  ERROR_TIMEOUT = -6
+  ERROR_TIMEOUT = -6,
+  ERROR_INSIDE_CALLBACK = -7  // the call would block the thread it is waiting on
 } Connection_Error_Code;
 
 typedef struct {
@@ -73,6 +74,13 @@ CONN_API int isConnected();
 // ERROR_NO_CONNECTION if initConnection was never called.
 CONN_API int waitForConnection(int timeoutMs);
 
+/* Both queue the message and return; see waitForConnection for whether a broker
+   is there to take it.
+
+   ERROR_INVALID_ARGS if `topic` starts with "__", which a broker drops.
+   ERROR_NO_CONNECTION if initConnection was never called. ERROR_SEND_FAILED if
+   the send queue is full: the broker is offline, or slower than the caller. The
+   other sending calls below report these the same way. */
 CONN_API int sendData(const char* topic, const char* data, int len);
 CONN_API int sendMessage(const char* topic, const char* text);
 
@@ -106,7 +114,8 @@ CONN_API int sendDataWithReply(const char* topic, const char* data, int len, con
    `outLen` (which includes the terminating NUL). */
 CONN_API int makeReplyTopic(const char* requestTopic, char* outBuffer, int outBufferCap, int* outLen);
 
-// Blocks the calling thread for up to timeoutMs waiting on the reply. On success, fills outBuffer
+// Blocks the calling thread for up to timeoutMs waiting on the reply, so it is refused with
+// ERROR_INSIDE_CALLBACK from a message callback. On success, fills outBuffer
 // (capacity outBufferCap) and outLen with the response. Returns ERROR_NO_CONNECTION when offline,
 // ERROR_TIMEOUT when no reply arrived in time, and ERROR_BUFFER_TOO_SMALL when the response did
 // not fit in outBufferCap (the reply is discarded; *outLen is set to the required capacity).
@@ -114,7 +123,11 @@ CONN_API int sendRequest(const char* topic, const char* payload, int payloadLen,
 
 // userData is passed back to the callback and also identifies the registration
 // for unregisterCallback.
-CONN_API void registerCallback(const char* topic, Message_Callback callback, void* userData);
+//
+// ERROR_INVALID_ARGS if topic or callback is NULL, or topic is empty or over 512
+// bytes, which a broker would ignore. SUCCESS means registered here, which may be
+// done before initConnection; a broker does not confirm subscriptions.
+CONN_API int registerCallback(const char* topic, Message_Callback callback, void* userData);
 
 /* The same, triggered only by messages of the origins in `scope` (a Wisp_Origin
    bitmask); registerCallback above is this with WISP_ORIGIN_ANY.
@@ -125,18 +138,20 @@ CONN_API void registerCallback(const char* topic, Message_Callback callback, voi
    or one holding unknown bits widens to WISP_ORIGIN_ANY, as does talking to a
    broker that predates scopes - an unrecognized subscription is widened, never
    dropped. */
-CONN_API void registerCallbackScoped(const char* topic, Message_Callback callback, void* userData, int scope);
+CONN_API int registerCallbackScoped(const char* topic, Message_Callback callback, void* userData, int scope);
 
 // Removes the registrations on topic whose userData matches the value given to
 // registerCallback. A callback already being dispatched when this returns may
 // still complete, so resources it uses must not be freed immediately.
-CONN_API void unregisterCallback(const char* topic, void* userData);
+// SUCCESS also when there was nothing to remove; ERROR_INVALID_ARGS if topic is
+// NULL.
+CONN_API int unregisterCallback(const char* topic, void* userData);
 
 // Discard library log output below `level` (a Wisp_Log_Level value). The
 // WISP_LOG_LEVEL environment variable ("debug", "info", "warn", "error") sets
 // the starting level; unset means WISP_LOG_INFO. May be called before
-// initConnection and adjusted at any time.
-CONN_API void setLogLevel(int level);
+// initConnection and adjusted at any time. ERROR_INVALID_ARGS if out of range.
+CONN_API int setLogLevel(int level);
 
 // Route library log output into `callback` instead of stdout/stderr; pass NULL
 // to restore the default output. The callback runs on internal library

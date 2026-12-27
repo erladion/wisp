@@ -127,6 +127,13 @@ TEST_F(PollingAdapterTest, FullBufferDiscardsOldestAndCountsIt) {
   EXPECT_LE(batch.size(), 4u);
 }
 
+TEST_F(PollingAdapterTest, SubscribeReportsATopicTheBrokerWouldIgnore) {
+  Wisp::MessagePoller poller;
+  EXPECT_FALSE(poller.subscribe(""));
+  EXPECT_FALSE(poller.subscribe("")) << "a refused topic was remembered as subscribed";
+  EXPECT_TRUE(poller.subscribe(kTopic));
+}
+
 TEST_F(PollingAdapterTest, UnsubscribeStopsCapturing) {
   Wisp::MessagePoller poller;
   poller.subscribe(kTopic);

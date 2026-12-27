@@ -84,14 +84,14 @@ public:
   /* Lambdas.
      `scope` narrows what triggers the callback to messages published on this
      client's own broker or to what the mesh carried in; see
-     ConnectionManager::registerCallback. */
+     ConnectionManager::registerCallback, also for when this returns false. */
   template <typename Callable>
-  static void registerCallback(const QString& key, QObject* context, Callable func, Origin scope = Origin::Any) {
+  static bool registerCallback(const QString& key, QObject* context, Callable func, Origin scope = Origin::Any) {
     using ArgType = typename CallableTraits<Callable>::ArgType;
     using BaseT = typename std::decay<ArgType>::type;
 
     const std::string stdKey = key.toStdString();
-    ConnectionManager::registerCallback(
+    const bool isRegistered = ConnectionManager::registerCallback(
         stdKey,
         [guard = QPointer<QObject>(context), func](const BaseT& payload) {
           if (QObject* target = guard.data()) {
@@ -100,18 +100,21 @@ public:
           }
         },
         context, scope);
-    unregisterWhenDestroyed(stdKey, context);
+    if (isRegistered) {
+      unregisterWhenDestroyed(stdKey, context);
+    }
+    return isRegistered;
   }
 
   // Class Member Functions (1 Argument)
   template <typename ClassType, typename ArgType>
-  static void registerCallback(const QString& key, ClassType* context, void (ClassType::*method)(ArgType), Origin scope = Origin::Any) {
+  static bool registerCallback(const QString& key, ClassType* context, void (ClassType::*method)(ArgType), Origin scope = Origin::Any) {
     static_assert(std::is_base_of<QObject, ClassType>::value, "Context must inherit from QObject!");
 
     using BaseT = typename std::decay<ArgType>::type;
 
     const std::string stdKey = key.toStdString();
-    ConnectionManager::registerCallback(
+    const bool isRegistered = ConnectionManager::registerCallback(
         stdKey,
         [guard = QPointer<ClassType>(context), method](const BaseT& payload) {
           if (ClassType* target = guard.data()) {
@@ -120,16 +123,19 @@ public:
           }
         },
         context, scope);
-    unregisterWhenDestroyed(stdKey, context);
+    if (isRegistered) {
+      unregisterWhenDestroyed(stdKey, context);
+    }
+    return isRegistered;
   }
 
   // Class Member Functions (0 Arguments)
   template <typename ClassType>
-  static void registerCallback(const QString& key, ClassType* context, void (ClassType::*method)(), Origin scope = Origin::Any) {
+  static bool registerCallback(const QString& key, ClassType* context, void (ClassType::*method)(), Origin scope = Origin::Any) {
     static_assert(std::is_base_of<QObject, ClassType>::value, "Context must inherit from QObject!");
 
     const std::string stdKey = key.toStdString();
-    ConnectionManager::registerCallback(
+    const bool isRegistered = ConnectionManager::registerCallback(
         stdKey,
         [guard = QPointer<ClassType>(context), method]() {
           if (ClassType* target = guard.data()) {
@@ -138,7 +144,10 @@ public:
           }
         },
         context, scope);
-    unregisterWhenDestroyed(stdKey, context);
+    if (isRegistered) {
+      unregisterWhenDestroyed(stdKey, context);
+    }
+    return isRegistered;
   }
 
 private:
