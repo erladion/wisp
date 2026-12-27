@@ -106,22 +106,12 @@ bool ipcEndpointIsServed(const std::string& endpoint) {
   return served;
 }
 
-// Best-effort extraction of the TCP port a broker binds, to advertise in beacons.
-std::uint16_t parseTcpPort(const std::vector<std::string>& addresses) {
-  for (const auto& addr : addresses) {
-    if (addr.rfind("tcp://", 0) != 0) {
-      continue;
-    }
-    const auto colon = addr.rfind(':');
-    if (colon == std::string::npos) {
-      continue;
-    }
-    std::uint16_t port = 0;
-    if (parsePort(addr.substr(colon + 1), false, port)) {
-      return port;
-    }
+// Whether a tcp:// host can only be reached from this machine.
+bool isLoopbackHost(const std::string& host) {
+  if (host == "localhost" || host == "[::1]" || host == "::1" || host == "lo") {
+    return true;
   }
-  return 0;
+  return host.rfind("127.", 0) == 0 && host.find_first_not_of("0123456789.") == std::string::npos;
 }
 
 }  // namespace
@@ -140,6 +130,24 @@ std::string peerLinkId(const std::string& brokerId, const std::string& key) {
     suffix[i] = hexChars[(hash >> (60 - i * 4)) & 0xf];
   }
   return LinkId::PREFIX + LinkId::tagOfBroker(brokerId) + "-" + suffix;
+}
+
+std::uint16_t networkPort(const std::vector<std::string>& bindAddresses) {
+  const std::string prefix = "tcp://";
+  for (const std::string& address : bindAddresses) {
+    if (address.rfind(prefix, 0) != 0) {
+      continue;
+    }
+    const std::size_t colon = address.rfind(':');
+    if (colon < prefix.size() || isLoopbackHost(address.substr(prefix.size(), colon - prefix.size()))) {
+      continue;
+    }
+    std::uint16_t port = 0;
+    if (parsePort(address.substr(colon + 1), false, port)) {
+      return port;
+    }
+  }
+  return 0;
 }
 
 }  // namespace Detail
@@ -187,10 +195,13 @@ void Broker::start(const std::vector<std::string>& bindAddresses) {
   // Discovery is set up before the broker thread exists, so m_discovery is
   // never written while that thread might read it (SET_CLUSTER handling).
   // Peers dialed this early just retry until the ROUTER binds.
+  m_discovery.reset();
   if (m_discoveryEnabled) {
-    const std::uint16_t routerPort = parseTcpPort(bindAddresses);
+    const std::uint16_t routerPort = Detail::networkPort(bindAddresses);
     if (routerPort == 0) {
-      Logger::Log(Logger::Warning, "Discovery enabled but no tcp:// bind address found; auto-mesh disabled");
+      // Peers could not dial back, and dialing them would put local traffic on
+      // the network after all.
+      Logger::Log(Logger::Info, "Not listening on the network, so not looking for other brokers either. Bind an address like tcp://*:5555 to join a mesh.");
     } else {
       m_discovery = std::make_unique<BrokerDiscovery>(
           m_clusterName, m_brokerId, routerPort, m_inspectorTcpPort, m_discoveryPort,
@@ -776,7 +787,7 @@ void Broker::broadcastStats(zmq::socket_t& socket, zmq::socket_t& inspectorSocke
   stats.set_kb_per_sec(kbSec);
   stats.set_total_msgs(m_totalMessages);
   stats.set_uptime_sec(uptime);
-  stats.set_cluster(m_clusterName);  // empty when discovery is disabled
+  stats.set_cluster(m_discovery ? m_clusterName : std::string());  // empty when discovery is off
   stats.set_total_dropped(m_totalDropped);
   stats.set_total_rejected_subs(m_rejectedSubscriptions);
 

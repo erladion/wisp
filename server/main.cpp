@@ -27,7 +27,10 @@ void printUsage(const char* program) {
       "Runs a Wisp broker bound to the given ZeroMQ endpoints, e.g.:\n"
       "  %s tcp://*:6666 ipc:///tmp/my_broker.sock\n"
       "\n"
-      "With no arguments it binds tcp://*:5555 and ipc:///tmp/broker.sock.\n"
+      "With no arguments it binds tcp://127.0.0.1:5555 and ipc:///tmp/broker.sock,\n"
+      "which only this machine can reach. Binding a network address, such as\n"
+      "tcp://*:5555, lets anyone who can reach it read and publish everything, and\n"
+      "turns on LAN auto-discovery.\n"
       "\n"
       "Options:\n"
       "  --inspector-port N  also expose the inspector tap on tcp://*:N and\n"
@@ -88,7 +91,7 @@ int main(int argc, char* argv[]) {
     bindings.push_back(arg);
   }
   if (bindings.empty()) {
-    bindings = {"tcp://*:5555", "ipc:///tmp/broker.sock"};
+    bindings = {"tcp://127.0.0.1:5555", "ipc:///tmp/broker.sock"};
   }
 
   // Block the shutdown signals before any thread is spawned, so every thread
@@ -101,7 +104,7 @@ int main(int argc, char* argv[]) {
 
   Broker broker;
 
-  // Auto-mesh on the LAN unless disabled. Brokers sharing a cluster name
+  // Auto-mesh on the LAN unless disabled, or not listening on it. Brokers sharing a cluster name
   // (WISP_CLUSTER, default "default") discover and link to each other with no
   // configuration. Set WISP_NO_DISCOVERY to turn it off.
   if (!std::getenv("WISP_NO_DISCOVERY")) {

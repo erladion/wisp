@@ -36,7 +36,7 @@ class SetClusterApiTest : public ::testing::Test {
 protected:
   void SetUp() override {
     m_broker.enableDiscovery("initial-cluster", kDiscoveryPort);
-    m_broker.start({kBrokerAddress});
+    m_broker.start({"tcp://*:25760"});
 
     // A separate client observes stats: the setCluster sender and this observer
     // are distinct so the broker's no-echo-to-sender rule can't hide the swap.

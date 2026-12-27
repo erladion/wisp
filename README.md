@@ -9,13 +9,13 @@
 
 # Wisp
 
-**A small C++ message broker over ZeroMQ** — topic pub/sub, request/reply, and zero-config LAN meshing, with a Qt packet inspector.
+**A small C++ message broker over ZeroMQ** — topic pub/sub, request/reply, and automatic LAN meshing, with a Qt packet inspector.
 
 </div>
 
 ## How it works
 
-Clients connect to a broker over ZeroMQ and exchange topic-addressed messages. Each message is two frames: a small **header** the broker parses to route, and an opaque **payload** the broker forwards untouched — so payloads can be any format (protobuf, JSON, raw bytes). Brokers **auto-discover each other on the local network** (UDP broadcast) and form a mesh with no configuration; set `WISP_CLUSTER` to keep separate meshes apart on the same LAN, or `WISP_NO_DISCOVERY` to turn it off. A broker only pulls the topics its own subscribers want across a link, so adding a broker to the mesh does not make every other one carry its traffic. The inspector can tap and display all live traffic. The full wire contract — framing, header encoding, control keys, handshake, meshing, discovery — is specified in [PROTOCOL.md](PROTOCOL.md).
+Clients connect to a broker over ZeroMQ and exchange topic-addressed messages. Each message is two frames: a small **header** the broker parses to route, and an opaque **payload** the broker forwards untouched — so payloads can be any format (protobuf, JSON, raw bytes). Brokers that listen on the network **auto-discover each other** (UDP broadcast) and form a mesh with no further configuration; set `WISP_CLUSTER` to keep separate meshes apart on the same LAN, or `WISP_NO_DISCOVERY` to turn it off. A broker only pulls the topics its own subscribers want across a link, so adding a broker to the mesh does not make every other one carry its traffic. The inspector can tap and display all live traffic. The full wire contract — framing, header encoding, control keys, handshake, meshing, discovery — is specified in [PROTOCOL.md](PROTOCOL.md).
 
 ## Components
 
@@ -116,7 +116,7 @@ Linking `Wisp::Broker` embeds a broker in your own process, so a self-contained 
 #include <wisp/broker.h>
 
 Wisp::Broker broker;
-broker.start({"tcp://*:5555"});
+broker.start({"tcp://127.0.0.1:5555"});   // this machine only; see Security
 ```
 
 Pick one linkage and stay in it: `Wisp::Broker` pairs with `Wisp::Core`, `Wisp::BrokerShared` with `Wisp::CoreShared`. Mixing them would put two copies of the client library's process-wide state (the logger, the `ConnectionManager` singleton) into one process.
@@ -148,20 +148,20 @@ The C++ client library's headers include neither protobuf nor ZeroMQ, so a progr
 
 ## Configuration
 
-The broker's bind endpoints are command-line arguments (default `tcp://*:5555` and `ipc:///tmp/broker.sock`):
+The broker's bind endpoints are command-line arguments. The default is `tcp://127.0.0.1:5555` and `ipc:///tmp/broker.sock`, which only this machine can reach. To serve other machines and mesh with other brokers, bind a network address — but read [Security](#security) first:
 
 ```sh
-./build/server/wisp-broker tcp://*:6666 ipc:///tmp/my_broker.sock
+./build/server/wisp-broker tcp://*:5555 ipc:///tmp/broker.sock
 ```
 
-The inspector always sees brokers on the local machine. To inspect one from another machine, start it with `--inspector-port N`: the broker then exposes its tap on `tcp://*:N` and advertises it in its discovery beacons, and the inspector lists every such broker it hears about — pick one from the dropdown to switch while it runs. **This is off by default and unauthenticated**: the tap carries every message, payloads included, so anyone who can reach that port can read all traffic through that broker.
+The inspector always sees brokers on the local machine. To inspect one from another machine, start it with `--inspector-port N`: the broker then exposes its tap on `tcp://*:N` and advertises it in its discovery beacons, and the inspector lists every such broker it hears about (a broker that only listens on this machine sends no beacons, so it is not listed) — pick one from the dropdown to switch while it runs. **This is off by default and unauthenticated**: the tap carries every message, payloads included, so anyone who can reach that port can read all traffic through that broker.
 
 Everything else is optional and set through environment variables:
 
 | Variable | Read by | Effect |
 |---|---|---|
 | `WISP_CLUSTER` | broker | Discovery cluster name (default `default`); brokers only mesh with brokers sharing it |
-| `WISP_NO_DISCOVERY` | broker | Set (to anything) to disable LAN auto-discovery |
+| `WISP_NO_DISCOVERY` | broker | Set (to anything) to disable LAN auto-discovery. It is always off for a broker that only listens on this machine |
 | `WISP_PEERS` | broker | Comma-separated peer broker endpoints to dial directly (e.g. `tcp://host-b:5555`), for networks UDP discovery can't reach — across subnets, containers, Kubernetes. A peer link is bidirectional, so only one side need list the other; these are not counted against the discovery peer cap. Seed only brokers discovery can't already reach: seeding one that is *also* discoverable forms a second, harmless link to it (the duplicate traffic is deduplicated), since a seed is matched by address string and discovery by broker id |
 | `WISP_LOG_LEVEL` | broker and any process embedding the client library | Minimum log severity: `debug`, `info` (default), `warn`, `error`. `debug` adds every subscribe and unsubscribe |
 | `WISP_INSPECTOR_SOCK` | broker, inspector, and `wisp-cli tap` | Local inspector tap endpoint (default `ipc:///tmp/broker_inspector.sock`). Give each broker on a host its own — see below |
@@ -171,4 +171,24 @@ Running several brokers on one host, give each one its own `WISP_INSPECTOR_SOCK`
 
 The log level and destination can also be changed at runtime — `Logger::setMinLevel`/`setHandler` from C++, `setLogLevel`/`setLogHandler` through the C ABI.
 
-The cluster can be swapped at runtime too: send the broker a `__SET_CLUSTER__` message whose payload is the new cluster name — the client library wraps this in a `setCluster` call (`setCluster("blue")`, on the C ABI and `ConnectionManager` alike) that validates the name before sending. The broker re-targets its beacons, drops the peer links it dialed, and tells the ones dialed *by* old-mesh peers to unlink — so the swap converges immediately rather than waiting for those peers to miss enough beacons. Any connected client may send this — consistent with the broker's open trust model.
+The cluster can be swapped at runtime too: send the broker a `__SET_CLUSTER__` message whose payload is the new cluster name — the client library wraps this in a `setCluster` call (`setCluster("blue")`, on the C ABI and `ConnectionManager` alike) that validates the name before sending. The broker re-targets its beacons, drops the peer links it dialed, and tells the ones dialed *by* old-mesh peers to unlink — so the swap converges immediately rather than waiting for those peers to miss enough beacons. Any connected client may send this — see below.
+
+## Security
+
+**Wisp has no authentication and no encryption.** Whoever can reach a broker's port is trusted completely. They can:
+
+- read every message, by subscribing to `*`
+- publish on any topic, and answer other clients' requests
+- take a client id before its owner connects, which locks the owner out
+- move the broker to another cluster with `__SET_CLUSTER__`
+
+The same goes for the mesh. A cluster name keeps meshes apart; it is not a password, and every beacon carries it in the clear. Any broker on the LAN that uses the same name joins, and by default they all use `default`.
+
+So a broker listens only on this machine unless told otherwise. Before binding a network address:
+
+- Do it only on a network where you trust every machine, or limit who can reach the port with a firewall or a VPN. Traffic is readable on its way across, too.
+- Bind the one address you need (`tcp://10.0.0.5:5555`) rather than `tcp://*:5555`.
+- Set `WISP_CLUSTER` to a name of your own, so you don't mesh with someone else's broker by accident, or `WISP_NO_DISCOVERY` if you want no mesh.
+- Leave `--inspector-port` off unless you need it.
+
+`WISP_PEERS` is followed whatever the broker listens on: a peer named there exchanges messages with this broker both ways.

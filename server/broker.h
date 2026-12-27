@@ -56,6 +56,10 @@ namespace Detail {
    public surface. */
 std::string peerLinkId(const std::string& brokerId, const std::string& key);
 
+/* The TCP port other machines can reach a broker with these bind addresses on,
+   which is what its beacons advertise. 0 if it only listens on this machine. */
+std::uint16_t networkPort(const std::vector<std::string>& bindAddresses);
+
 }  // namespace Detail
 
 class Broker {
@@ -107,7 +111,8 @@ public:
   void disconnectFromPeer(const std::string& peerAddress);
 
   // Enable automatic LAN peer discovery (UDP broadcast beacons). Brokers sharing
-  // a cluster name auto-mesh. Call before start().
+  // a cluster name auto-mesh. Has no effect on a broker that only listens on
+  // this machine (loopback or ipc://). Call before start().
   void enableDiscovery(const std::string& clusterName, std::uint16_t discoveryPort = BrokerDiscovery::DefaultPort);
 
   // Additionally expose the inspector tap on tcp://*:port so tools elsewhere

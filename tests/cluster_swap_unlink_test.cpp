@@ -34,7 +34,7 @@ protected:
     m_pLeaver = std::make_unique<Broker>();
     m_pLeaver->setInspectorEndpoint("ipc:///tmp/wisp_unlink_leaver_" + std::to_string(::getpid()) + ".sock");
     m_pLeaver->enableDiscovery("blue");
-    m_pLeaver->start({kLeaver});
+    m_pLeaver->start({"tcp://*:25581"});
 
     m_pStayer = std::make_unique<Broker>();
     m_pStayer->setInspectorEndpoint("ipc:///tmp/wisp_unlink_stayer_" + std::to_string(::getpid()) + ".sock");

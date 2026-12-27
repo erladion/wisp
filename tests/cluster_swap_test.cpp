@@ -34,7 +34,7 @@ constexpr std::uint16_t kDiscoveryPort = 25995;
 TEST(ClusterSwapTest, SetClusterMessageSwapsTheAdvertisedCluster) {
   Broker broker;
   broker.enableDiscovery("initial-cluster", kDiscoveryPort);
-  broker.start({kBrokerAddress});
+  broker.start({"tcp://*:25721"});
 
   SafeQueue<Envelope> inbound;
   ConnectionConfig cfg;

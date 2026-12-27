@@ -9,8 +9,8 @@ one side) are out of scope. Source of truth for the encodings:
 ## Transport and framing
 
 Clients connect a ZeroMQ **DEALER** socket to the broker's **ROUTER** endpoint
-(any ZeroMQ transport; the stock broker binds `tcp://*:5555` and
-`ipc:///tmp/broker.sock`). The DEALER's ZeroMQ routing id is the client's
+(any ZeroMQ transport; the stock broker binds `tcp://127.0.0.1:5555` and
+`ipc:///tmp/broker.sock` by default). The DEALER's ZeroMQ routing id is the client's
 identity — set it to a unique, stable client id. ZeroMQ silently ignores a
 second client whose id is already connected.
 
@@ -270,6 +270,9 @@ WISP|1|<cluster>|<uuid>|<router_port>|<tap_port>
 tap (see below), or `0` when it exposes none. Brokers ignore beacons from
 other clusters and their own uuid; monitoring tools listen without filtering
 so they can see every mesh.
+
+A broker that only listens on its own machine neither beacons nor dials the
+brokers it could hear.
 
 Tools that consume beacons must **listen only, never transmit**: a broker that
 hears a beacon treats the sender as a peer broker and may dial it. For each same-cluster pair, exactly one side
