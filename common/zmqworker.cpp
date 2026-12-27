@@ -2,6 +2,7 @@
 
 #include "logger.h"
 #include "messagekeys.h"
+#include "threadsignals.h"
 #include "wireframe.h"
 #include "zmqframes.h"
 
@@ -227,6 +228,7 @@ void ZmqWorker::setMessageCallback(WorkerMessageCallback callback) {
 }
 
 void ZmqWorker::run() {
+  blockHostSignals();
   try {
     runLoop();
   } catch (const zmq::error_t& e) {

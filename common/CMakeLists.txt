@@ -82,6 +82,7 @@ add_library(WispObjects OBJECT
     connectionapi.cpp
     logger.h
     messagekeys.h
+    threadsignals.h
     workerinterface.h
     connectionmanager.h
     connectionmanager.cpp

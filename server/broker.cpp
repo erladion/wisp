@@ -3,6 +3,7 @@
 #include "config.h"
 #include "logger.h"
 #include "messagekeys.h"
+#include "threadsignals.h"
 #include "uuidhelper.h"
 #include "wireframe.h"
 #include "zmqframes.h"
@@ -261,6 +262,8 @@ void Broker::stop() {
 }
 
 void Broker::run(const std::vector<std::string>& addresses) {
+  blockHostSignals();
+
   zmq::socket_t socket(m_context, ZMQ_ROUTER);
   socket.set(zmq::sockopt::linger, 0);
   socket.set(zmq::sockopt::router_mandatory, 1);
