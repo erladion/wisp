@@ -133,7 +133,7 @@ protected:
    unsubscribed on the broker.
 
    Unlike SUBSCRIBE, an UNSUBSCRIBE has no second chance: the handler is gone
-   from m_msgHandlers, so the reconnect's resubscribeAll never mentions the
+   from m_pCallbacks, so the reconnect's resubscribeAll never mentions the
    topic again. Skipping it while offline leaves the broker routing to a
    subscription the client has forgotten, until the client times out entirely -
    and since sendRequest() subscribes a fresh reply topic per call, a

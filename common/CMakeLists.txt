@@ -78,6 +78,8 @@ add_library(WispObjects OBJECT
     zmqworker.cpp
     beacon.h
     beacon.cpp
+    callbackregistry.h
+    callbackregistry.cpp
     connectionapi.h
     connectionapi.cpp
     logger.h

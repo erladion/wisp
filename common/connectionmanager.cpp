@@ -5,6 +5,7 @@
 #include <future>
 
 #include "beacon.h"
+#include "callbackregistry.h"
 #include "logger.h"
 #include "wireframe.h"
 #include "workerinterface.h"
@@ -23,17 +24,6 @@ namespace {
 // replyToSender() work from inside a plain MessageCallback without changing
 // its signature for every handler.
 thread_local std::string t_currentReplyTopic;
-
-// What a topic's whole registration list wants between them. The broker knows
-// one scope per subscription, so it is asked for the widest any handler needs
-// and the narrower ones are filtered on delivery.
-Origin unionScope(const CallbackList& callbacks) {
-  Origin scope = static_cast<Origin>(0);
-  for (const CallbackEntry& entry : callbacks) {
-    scope = widen(scope, entry.scope);
-  }
-  return scope;
-}
 }  // namespace
 
 std::shared_ptr<ConnectionManager> ConnectionManager::s_instance = nullptr;
@@ -218,7 +208,7 @@ RequestResult ConnectionManager::tryRequest(const std::string& requestTopic, con
 }
 
 ConnectionManager::ConnectionManager(const ConnectionConfig& config)
-    : m_clientId(config.clientId), m_queue(std::make_unique<SafeQueue<Envelope>>()), m_running(true), m_connected(false), m_scopedHandlers(0) {
+    : m_clientId(config.clientId), m_queue(std::make_unique<SafeQueue<Envelope>>()), m_running(true), m_connected(false), m_pCallbacks(std::make_unique<CallbackRegistry>()) {
   // ZeroMQ rejects a routing id outside 1-255 bytes, and the worker thread
   // has no way to recover from that - correct the id here instead.
   if (m_clientId.empty()) {
@@ -245,9 +235,7 @@ ConnectionManager::ConnectionManager(const ConnectionConfig& config)
       sendRawEnvelope(createControlEnvelope(Keys::CONNECT, ""));
 
       // Re-send subscriptions
-      for (auto const& [topic, _] : m_msgHandlers) {
-        sendRawEnvelope(createSubscribeEnvelope(topic));
-      }
+      m_pCallbacks->forEachTopic([this](const std::string& topic) { sendRawEnvelope(createSubscribeEnvelope(topic)); });
     }
   };
 
@@ -363,9 +351,7 @@ void ConnectionManager::resubscribeAll() {
   std::lock_guard<std::mutex> lock(m_mapMutex);
   Logger::Log(Logger::Info, "Server requested Reset. Re-sending all subscriptions...");
 
-  for (auto const& [topic, _] : m_msgHandlers) {
-    sendRawEnvelope(createSubscribeEnvelope(topic));
-  }
+  m_pCallbacks->forEachTopic([this](const std::string& topic) { sendRawEnvelope(createSubscribeEnvelope(topic)); });
 }
 
 bool ConnectionManager::registerInternal(const std::string& key, MessageCallback callback, void* instance, Origin scope) {
@@ -476,30 +462,16 @@ void ConnectionManager::processingLoop() {
 }
 
 void ConnectionManager::handleMessage(const Envelope& env) {
-  const std::string& topic = env.header.topic();
-  static const std::string wildcardTopic{Keys::WILDCARD_TOPIC};
-
-  // Snapshots, not copies: the shared_ptrs keep the lists alive while
-  // dispatching even if a concurrent unregistration replaces them. Handlers
-  // registered under the wildcard topic receive every delivered message.
-  std::shared_ptr<const CallbackList> callbacks;
-  std::shared_ptr<const CallbackList> wildcardCallbacks;
-  bool anyScoped = false;
+  // Matched under the lock and dispatched outside it, so a callback is free to
+  // register and unregister.
+  CallbackRegistry::Matches matches;
+  bool hasScoped = false;
   {
     std::lock_guard<std::mutex> lock(m_mapMutex);
-    auto it = m_msgHandlers.find(topic);
-    if (it != m_msgHandlers.end()) {
-      callbacks = it->second;
-    }
-    if (topic != wildcardTopic) {
-      it = m_msgHandlers.find(wildcardTopic);
-      if (it != m_msgHandlers.end()) {
-        wildcardCallbacks = it->second;
-      }
-    }
-    anyScoped = m_scopedHandlers > 0;
+    matches = m_pCallbacks->match(env.header.topic());
+    hasScoped = m_pCallbacks->hasScoped();
   }
-  if (!callbacks && !wildcardCallbacks) {
+  if (matches.empty()) {
     return;
   }
 
@@ -511,51 +483,30 @@ void ConnectionManager::handleMessage(const Envelope& env) {
      behaviour a scope was narrowing from, rather than one silently receiving
      nothing. */
   bool isLocal = true;
-  if (anyScoped && m_pWorker) {
+  if (hasScoped && m_pWorker) {
     const std::string brokerId = m_pWorker->brokerId();
     isLocal = brokerId.empty() || env.header.origin_broker_id() == brokerId;
   }
 
-  const std::string& data = env.payload;
-
-  const auto dispatch = [&data, isLocal](const std::shared_ptr<const CallbackList>& list) {
-    if (!list) {
-      return;
-    }
-    for (const auto& entry : *list) {
-      if (!scopeAccepts(entry.scope, isLocal)) {
-        continue;
-      }
-      try {
-        if (entry.func) {
-          entry.func(data);
-        }
-      } catch (const std::exception& e) {
-        Logger::Log(Logger::Error, std::string("User Callback Exception: ") + e.what());
-      } catch (...) {
-        Logger::Log(Logger::Error, "Unknown User Exception");
-      }
-    }
-  };
-
   t_currentReplyTopic = env.header.reply_topic();
-  dispatch(callbacks);
-  dispatch(wildcardCallbacks);
+  matches.forEach(isLocal, [&env](const MessageCallback& callback) {
+    try {
+      if (callback) {
+        callback(env.payload);
+      }
+    } catch (const std::exception& e) {
+      Logger::Log(Logger::Error, std::string("User Callback Exception: ") + e.what());
+    } catch (...) {
+      Logger::Log(Logger::Error, "Unknown User Exception");
+    }
+  });
   t_currentReplyTopic.clear();
 }
 
 void ConnectionManager::performRegistration(const std::string& key, MessageCallback callback, void* instance, Origin scope) {
   std::lock_guard<std::mutex> lock(m_mapMutex);
 
-  auto& slot = m_msgHandlers[key];
-  auto next = slot ? std::make_shared<CallbackList>(*slot) : std::make_shared<CallbackList>();
-  next->push_back({instance, std::move(callback), scope});
-  slot = std::move(next);
-
-  if (scope != Origin::Any) {
-    m_scopedHandlers++;
-  }
-
+  m_pCallbacks->add(key, std::move(callback), instance, scope);
   if (m_connected) {
     sendRawEnvelope(createSubscribeEnvelope(key));
   }
@@ -564,44 +515,29 @@ void ConnectionManager::performRegistration(const std::string& key, MessageCallb
 void ConnectionManager::performUnregistration(const std::string& key, void* instance) {
   std::lock_guard<std::mutex> lock(m_mapMutex);
 
-  auto it = m_msgHandlers.find(key);
-  if (it == m_msgHandlers.end() || !it->second) {
-    return;
-  }
+  switch (m_pCallbacks->remove(key, instance)) {
+    case CallbackRegistry::Removal::Nothing:
+      break;
 
-  const Origin scopeBefore = unionScope(*it->second);
+    case CallbackRegistry::Removal::TopicDropped:
+      // Sent whether or not the connection is currently up, unlike SUBSCRIBE.
+      // The topic is gone from m_pCallbacks, so a reconnect's resubscribeAll
+      // will never mention it again - skipping the UNSUBSCRIBE while briefly
+      // offline would strand the subscription on a broker that is still
+      // running, until it times the whole client out. sendRequest's per-request
+      // reply topics make that leak unbounded for a long-lived client. Control
+      // messages are queued regardless of online state, so a flap no longer
+      // loses this.
+      sendRawEnvelope(createControlEnvelope(Keys::UNSUBSCRIBE, key));
+      break;
 
-  auto next = std::make_shared<CallbackList>();
-  next->reserve(it->second->size());
-  for (const CallbackEntry& entry : *it->second) {
-    if (entry.instance != instance) {
-      next->push_back(entry);
-    } else if (entry.scope != Origin::Any) {
-      m_scopedHandlers--;
-    }
-  }
-
-  if (next->empty()) {
-    m_msgHandlers.erase(it);
-
-    // Sent whether or not the connection is currently up, unlike SUBSCRIBE.
-    // The handler is gone from m_msgHandlers, so a reconnect's resubscribeAll
-    // will never mention this topic again - skipping the UNSUBSCRIBE while
-    // briefly offline would strand the subscription on a broker that is still
-    // running, until it times the whole client out. sendRequest's per-request
-    // reply topics make that leak unbounded for a long-lived client. Control
-    // messages are queued regardless of online state, so a flap no longer
-    // loses this.
-    sendRawEnvelope(createControlEnvelope(Keys::UNSUBSCRIBE, key));
-  } else {
-    it->second = std::move(next);
-
-    // Losing the last handler that wanted the mesh (or the last that wanted
-    // local traffic) narrows what the broker should still send. Only worth a
-    // message when it actually changed; a reconnect re-sends the union anyway.
-    if (m_connected && unionScope(*it->second) != scopeBefore) {
-      sendRawEnvelope(createSubscribeEnvelope(key));
-    }
+    case CallbackRegistry::Removal::ScopeChanged:
+      // Narrows what the broker should still send. A reconnect re-sends the
+      // union anyway.
+      if (m_connected) {
+        sendRawEnvelope(createSubscribeEnvelope(key));
+      }
+      break;
   }
 }
 
@@ -611,10 +547,7 @@ Envelope ConnectionManager::createControlEnvelope(const std::string& controlKey,
 
 Envelope ConnectionManager::createSubscribeEnvelope(const std::string& key) const {
   Envelope env = Wire::makeControl(Keys::SUBSCRIBE, m_clientId, key);
-  auto it = m_msgHandlers.find(key);
-  if (it != m_msgHandlers.end() && it->second) {
-    env.payload = encodeSubscribeScope(unionScope(*it->second));
-  }
+  env.payload = encodeSubscribeScope(m_pCallbacks->scopeOf(key));
   return env;
 }
 

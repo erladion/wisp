@@ -19,6 +19,7 @@ set(BROKER_TEST_SOURCES
   any_payload_roundtrip_test.cpp
   beacon_test.cpp
   c_api_test.cpp
+  callback_registry_test.cpp
   callback_shapes_test.cpp
   cli_options_test.cpp
   cli_payload_format_test.cpp
@@ -28,8 +29,8 @@ set(BROKER_TEST_SOURCES
   cluster_swap_test.cpp
   cluster_swap_unlink_test.cpp
   control_ordering_test.cpp
-  dedup_text_uuid_test.cpp
   dedup_history_test.cpp
+  dedup_text_uuid_test.cpp
   delivery_test.cpp
   discovery_test.cpp
   handshake_test.cpp

@@ -8,12 +8,12 @@
 #include <cstring>
 #include <deque>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -38,20 +38,9 @@ namespace Wisp {
    code that needs the framing itself - the broker, the worker, the CLI. */
 struct Envelope;
 class WorkerInterface;
+class CallbackRegistry;
 
 using MessageCallback = std::function<void(const std::string&)>;
-
-struct CallbackEntry {
-  void* instance;
-  MessageCallback func;
-  // Which origins this registration wants; see Origin in messagekeys.h.
-  Origin scope;
-};
-
-// Registrations per topic are stored as immutable snapshots: dispatch grabs
-// the shared_ptr under the lock and iterates outside it, allocation-free;
-// (un)registration replaces the whole list (copy-on-write - rare and cheap).
-using CallbackList = std::vector<CallbackEntry>;
 
 template <typename T, typename Enable = void>
 struct DataSerializer {
@@ -530,14 +519,8 @@ private:
   std::condition_variable m_statusCv;
 
   std::mutex m_mapMutex;
-  std::map<std::string, std::shared_ptr<const CallbackList>> m_msgHandlers;
-  /* Registrations that asked for something narrower than Origin::Any, guarded
-     by m_mapMutex like the map itself.
-
-     Classifying a message means asking the worker which broker it is connected
-     to; with none of these there is nothing to classify, so a client that never
-     scopes a callback pays nothing per message for the feature existing. */
-  std::size_t m_scopedHandlers;
+  // Guarded by m_mapMutex. Held by pointer to keep its header out of this one.
+  std::unique_ptr<CallbackRegistry> m_pCallbacks;
 
   static std::vector<std::tuple<std::string, MessageCallback, void*, Origin>> s_pendingMsgCallbacks;
 };
