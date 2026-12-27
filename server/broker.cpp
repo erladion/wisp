@@ -23,36 +23,19 @@ namespace Wisp {
 
 namespace {
 
-// Peer workers ping this inproc endpoint after queueing into the inbound queue,
-// so a peer message interrupts the broker poll instead of waiting out its
-// timeout. Per-context namespace, so multiple brokers in one process don't clash.
-constexpr const char* PEER_WAKE_ENDPOINT = "inproc://peer_wake";
-
-// How long a peer worker waits for room in the broker's inbound queue before
-// dropping. Bounded on purpose - see the message callback in addPeer().
-constexpr std::chrono::milliseconds PEER_INBOUND_WAIT{100};
-
-// Queue a DISCONNECT through a peer link before stopping it, so the remote
-// broker forgets the link immediately instead of waiting out its zombie
-// timeout. The worker's shutdown drain sends it as the socket closes.
-void disconnectPeerLink(ZmqWorker& link, const std::string& brokerId) {
-  link.writeControlMessage(Wire::makeControl(Keys::DISCONNECT, brokerId));
-}
-
-// Carries interest over the broker's own links and sockets. Used with the peer
-// mutex held, from the broker thread.
+// Carries interest over the broker's own links and sockets.
 class LinkInterestSink final : public InterestSink {
 public:
-  LinkInterestSink(zmq::socket_t& socket, std::unordered_map<std::string, PeerLink>& peers, const std::string& brokerId)
-      : m_socket(socket), m_peers(peers), m_brokerId(brokerId) {}
+  LinkInterestSink(zmq::socket_t& socket, PeerLinks& peerLinks, const std::string& brokerId)
+      : m_socket(socket), m_peerLinks(peerLinks), m_brokerId(brokerId) {}
 
   bool subscribe(const std::string& peerKey, const std::string& topic, int distance) override {
     const std::string payload = {static_cast<char>(Origin::Any), static_cast<char>(distance)};
-    return sendControl(peerKey, Keys::SUBSCRIBE, topic, payload);
+    return m_peerLinks.sendControl(peerKey, Keys::SUBSCRIBE, topic, payload);
   }
 
   bool unsubscribe(const std::string& peerKey, const std::string& topic) override {
-    return sendControl(peerKey, Keys::UNSUBSCRIBE, topic, std::string());
+    return m_peerLinks.sendControl(peerKey, Keys::UNSUBSCRIBE, topic, std::string());
   }
 
   bool advertise(const std::string& clientId, Interest::Kind kind, const InterestMap& topics) override {
@@ -61,19 +44,8 @@ public:
   }
 
 private:
-  bool sendControl(const std::string& peerKey, const std::string& key, const std::string& topic, const std::string& payload) {
-    auto it = m_peers.find(peerKey);
-    if (it == m_peers.end()) {
-      return false;
-    }
-    Envelope env = Wire::makeControl(key, it->second.linkId, topic);
-    env.payload = payload;
-    return it->second.worker->writeControlMessage(std::move(env));
-  }
-
-private:
   zmq::socket_t& m_socket;
-  std::unordered_map<std::string, PeerLink>& m_peers;
+  PeerLinks& m_peerLinks;
   const std::string& m_brokerId;
 };
 
@@ -118,20 +90,6 @@ bool isLoopbackHost(const std::string& host) {
 
 namespace Detail {
 
-std::string peerLinkId(const std::string& brokerId, const std::string& key) {
-  std::uint64_t hash = 14695981039346656037ULL;
-  for (const unsigned char c : key) {
-    hash = (hash ^ c) * 1099511628211ULL;
-  }
-
-  static const char hexChars[] = "0123456789abcdef";
-  std::string suffix(8, '0');
-  for (int i = 0; i < 8; ++i) {
-    suffix[i] = hexChars[(hash >> (60 - i * 4)) & 0xf];
-  }
-  return LinkId::PREFIX + LinkId::tagOfBroker(brokerId) + "-" + suffix;
-}
-
 std::uint16_t networkPort(const std::vector<std::string>& bindAddresses) {
   const std::string prefix = "tcp://";
   for (const std::string& address : bindAddresses) {
@@ -158,8 +116,8 @@ Broker::Broker(std::chrono::milliseconds clientTimeout)
       m_clientTimeout(clientTimeout),
       m_cleanupInterval(std::min<std::chrono::milliseconds>(std::chrono::seconds(2), clientTimeout / 2)),
       m_brokerId(generateUUID()),
-      m_linkNews(false),
       m_interest(m_subscriptions),
+      m_peerLinks(m_context, m_brokerId),
       m_discoveryEnabled(false),
       m_discoveryPort(BrokerDiscovery::DefaultPort),
       m_inspectorTcpPort(0),
@@ -167,7 +125,6 @@ Broker::Broker(std::chrono::milliseconds clientTimeout)
       m_tapSubscriptions(0),
       m_totalMessages(0),
       m_totalDropped(0),
-      m_peerDropThrottle(),
       m_rejectedSubscriptions(0),
       m_subRejectThrottle(),
       m_msgsInterval(0),
@@ -186,7 +143,7 @@ void Broker::start(const std::vector<std::string>& bindAddresses) {
 
   // Reopen the peer queue: stop() closes it to unwedge blocked peer workers,
   // which would otherwise leave a restarted broker deaf to its peers.
-  m_peerInboundQueue.reset();
+  m_peerLinks.startReceiving();
 
   m_running = true;
   m_startTime = std::chrono::steady_clock::now();
@@ -205,8 +162,8 @@ void Broker::start(const std::vector<std::string>& bindAddresses) {
     } else {
       m_discovery = std::make_unique<BrokerDiscovery>(
           m_clusterName, m_brokerId, routerPort, m_inspectorTcpPort, m_discoveryPort,
-          [this](const std::string& uuid, const std::string& address) { addPeer(uuid, address); },
-          [this](const std::string& uuid) { removePeer(uuid); });
+          [this](const std::string& uuid, const std::string& address) { m_peerLinks.add(uuid, address); },
+          [this](const std::string& uuid) { m_peerLinks.remove(uuid); });
       m_discovery->start();
     }
   }
@@ -225,21 +182,13 @@ void Broker::stop() {
   // Wake any peer worker blocked pushing into the inbound queue; without
   // this, the peer joins below can wait forever on a thread wedged in the
   // message callback once the broker thread is no longer draining.
-  m_peerInboundQueue.stop();
+  m_peerLinks.stopReceiving();
 
   if (m_brokerThread.joinable()) {
     m_brokerThread.join();
   }
 
-  std::unordered_map<std::string, PeerLink> peers;
-  {
-    std::lock_guard<std::mutex> lock(m_peersMutex);
-    peers.swap(m_peers);
-  }
-  for (auto& [key, peer] : peers) {
-    disconnectPeerLink(*peer.worker, m_brokerId);
-    peer.worker->stop();
-  }
+  m_peerLinks.removeAll();
 }
 
 void Broker::run(const std::vector<std::string>& addresses) {
@@ -281,11 +230,8 @@ void Broker::run(const std::vector<std::string>& addresses) {
     }
   }
 
-  // Wake pings from peer workers (see PEER_WAKE_ENDPOINT). The queue itself
-  // stays the data path; this socket only interrupts the poll.
-  zmq::socket_t peerWakeSocket(m_context, ZMQ_PULL);
-  peerWakeSocket.set(zmq::sockopt::linger, 0);
-  peerWakeSocket.bind(PEER_WAKE_ENDPOINT);
+  // Only interrupts the poll; the messages come from takeMessages().
+  zmq::socket_t peerWakeSocket = m_peerLinks.openWakeSocket();
 
   std::size_t boundCount = 0;
   for (const auto& addr : addresses) {
@@ -390,7 +336,7 @@ void Broker::run(const std::vector<std::string>& addresses) {
     // Poll for peer messages, drained in one lock acquisition. The queue hands
     // over payloads as strings; wrap each in a zmq message once so the shared
     // fan-out path applies.
-    m_peerInboundQueue.drainTo(peerBatch);
+    m_peerLinks.takeMessages(peerBatch);
     // After the drain and before the processing: whatever interest came ahead
     // of these messages is then in place for them.
     applyLinkNews(socket);
@@ -421,7 +367,6 @@ void Broker::run(const std::vector<std::string>& addresses) {
     }
 
     if (now - lastRefresh > InterestRefreshInterval) {
-      std::lock_guard<std::mutex> lock(m_peersMutex);
       m_interest.refreshInbound();
       lastRefresh = now;
     }
@@ -499,7 +444,7 @@ void Broker::processMessage(zmq::socket_t& socket,
   }
 
   deliverToSubscribers(socket, header, headerBytes, payload, senderId, isFromPeer);
-  forwardToPeers(header.topic(), headerBytes, payload);
+  forwardToPeers(socket, header.topic(), headerBytes, payload);
 }
 
 bool Broker::handleClientMessage(zmq::socket_t& socket, const broker::MessageHeader& header, zmq::message_t& payload, const std::string& senderId) {
@@ -566,7 +511,6 @@ bool Broker::handleClientMessage(zmq::socket_t& socket, const broker::MessageHea
       }
       if (isLink) {
         const int distance = Interest::distanceFromSubscribe(payload.data<char>(), payload.size());
-        std::lock_guard<std::mutex> lock(m_peersMutex);
         changed = m_interest.noteSubscribed(senderId, header.topic(), distance) || changed;
       }
       if (changed) {
@@ -580,7 +524,6 @@ bool Broker::handleClientMessage(zmq::socket_t& socket, const broker::MessageHea
     if (m_subscriptions.unsubscribe(senderId, header.topic())) {
       Logger::Log(Logger::Debug, "Client " + senderId + " Unsubscribed from " + header.topic());
       if (isLink) {
-        std::lock_guard<std::mutex> lock(m_peersMutex);
         m_interest.noteUnsubscribed(senderId, header.topic());
       }
       noteInterest(socket, header.topic());
@@ -681,37 +624,11 @@ void Broker::deliverToSubscribers(zmq::socket_t& socket, const broker::MessageHe
   }
 }
 
-void Broker::forwardToPeers(const std::string& topic, const std::string& headerBytes, zmq::message_t& payload) {
-  // Encoded once and shared by every link: one payload materialization and no
-  // header re-encoding, so an extra peer costs a refcount bump. Not at all when
-  // no link wants the message.
-  Wire::WireMessagePtr fwd;
-
-  std::lock_guard<std::mutex> lock(m_peersMutex);
-  for (auto& [key, peer] : m_peers) {
-    if (!m_interest.isWantedBy(key, topic)) {
-      continue;
-    }
-    if (!fwd) {
-      fwd = Wire::makeWireMessage(headerBytes, std::string(payload.data<char>(), payload.size()));
-    }
-    if (!peer.worker->writeEncoded(fwd)) {
-      notePeerDrop(key);
-    }
-  }
-}
-
-// A peer link refuses forwarded traffic once its queue is full: the link is
-// down, or the remote is slower than this broker routes. Waiting instead would
-// stall every client this broker serves (see ZmqWorker::writeEncoded), so the
-// message goes - counted, because a mesh losing traffic is otherwise invisible.
-void Broker::notePeerDrop(const std::string& peerKey) {
-  m_totalDropped++;
-  if (!m_peerDropThrottle.ready()) {
-    return;
-  }
-  Logger::Log(Logger::Warning, "Peer link '" + peerKey + "' is not keeping up - forwarded messages are being dropped (" +
-                                   std::to_string(m_totalDropped) + " drops broker-wide since startup)");
+void Broker::forwardToPeers(zmq::socket_t& socket, const std::string& topic, const std::string& headerBytes, const zmq::message_t& payload) {
+  // A link opened just before this message was sent has to carry it too.
+  applyLinkNews(socket);
+  // Counted, because a mesh losing traffic is otherwise invisible.
+  m_totalDropped += m_peerLinks.forward(m_interest, topic, headerBytes, payload);
 }
 
 bool Broker::canSubscribe(const std::string& clientId, const std::string& topic) const {
@@ -773,16 +690,10 @@ void Broker::broadcastStats(zmq::socket_t& socket, zmq::socket_t& inspectorSocke
   const double msgsSec = static_cast<double>(m_msgsInterval) / intervalSec;
   const double kbSec = static_cast<double>(m_bytesInterval) / 1024.0 / intervalSec;
 
-  size_t peersCount = 0;
-  {
-    std::lock_guard<std::mutex> lock(m_peersMutex);
-    peersCount = m_peers.size();
-  }
-
   broker::SystemStats stats;
   stats.set_broker_id(m_brokerId);
   stats.set_clients_count(m_clients.size());
-  stats.set_peers_count(peersCount);
+  stats.set_peers_count(m_peerLinks.size());
   stats.set_msgs_per_sec(static_cast<int>(msgsSec + 0.5));
   stats.set_kb_per_sec(kbSec);
   stats.set_total_msgs(m_totalMessages);
@@ -841,12 +752,12 @@ void Broker::broadcastStats(zmq::socket_t& socket, zmq::socket_t& inspectorSocke
 
 void Broker::connectToPeer(const std::string& peerAddress) {
   // Manual peering keys the link by its address.
-  addPeer(peerAddress, peerAddress);
+  m_peerLinks.add(peerAddress, peerAddress);
 }
 
 void Broker::disconnectFromPeer(const std::string& peerAddress) {
   // Keyed by address, as connectToPeer added it.
-  removePeer(peerAddress);
+  m_peerLinks.remove(peerAddress);
 }
 
 void Broker::enableDiscovery(const std::string& clusterName, std::uint16_t discoveryPort) {
@@ -871,160 +782,16 @@ void Broker::setInspectorEndpoint(const std::string& endpoint) {
   }
 }
 
-void Broker::addPeer(const std::string& key, const std::string& peerAddress) {
-  ConnectionConfig config;
-  config.address = peerAddress;
-  config.clientId = Detail::peerLinkId(m_brokerId, key);
-
-  // A peer link is a thread plus two zmq sockets and a context; constructing or
-  // starting one throws when the process is out of descriptors or threads.
-  // Discovery drives this from beacon traffic, so an unguarded throw here would
-  // ride up through the discovery thread and terminate the process. Log and
-  // skip the peer instead - the broker keeps serving everyone it already has.
-  try {
-    auto worker = std::make_unique<ZmqWorker>(config, nullptr, nullptr);
-
-    // Owned by the callback and used only on the worker thread (worker->start()
-    // provides the hand-off barrier zmq requires for socket migration).
-    auto wakeSocket = std::make_shared<zmq::socket_t>(m_context, ZMQ_PUSH);
-    wakeSocket->set(zmq::sockopt::linger, 0);
-    wakeSocket->connect(PEER_WAKE_ENDPOINT);
-
-    // `mutable` so the throttle below can be updated; one instance per link, and
-    // a link's callback only ever runs on its own worker thread.
-    auto inbox = std::make_shared<LinkInbox>();
-    worker->setMessageCallback([this, linkId = config.clientId, wakeSocket, inbox, dropThrottle = LogThrottle()](const Envelope& env) mutable {
-      const auto wakeBroker = [&wakeSocket] {
-        zmq::message_t ping;
-        (void)wakeSocket->send(ping, zmq::send_flags::dontwait);
-      };
-
-      // All three are left for the broker thread, which owns the interest state.
-
-      /* The remote has left the cluster, so nothing is wanted there. The link
-         stays up: discovery retires it once the beacons stop, and a remote that
-         comes back sends a RESET, which starts the session afresh. */
-      if (env.header.handler_key() == Keys::UNLINK) {
-        Logger::Log(Logger::Info, "Peer link '" + linkId + "' was told to unlink; no longer forwarding to it");
-        inbox->noteInterest(env.header.sender_id(), Interest::Kind::Snapshot, {});
-        m_linkNews = true;
-        wakeBroker();
-        return;
-      }
-
-      if (env.header.handler_key() == Keys::RESET) {
-        inbox->noteReset(env.header.sender_id());
-        m_linkNews = true;
-        wakeBroker();
-        return;
-      }
-
-      if (env.header.handler_key() == Keys::INTEREST) {
-        Interest::Kind kind;
-        InterestMap topics;
-        if (Interest::decode(env.payload, kind, topics)) {
-          inbox->noteInterest(env.header.sender_id(), kind, std::move(topics));
-          m_linkNews = true;
-          wakeBroker();
-        }
-        return;
-      }
-
-      /* Bounded, never an unbounded wait.
-
-         This runs on the peer worker's thread and the broker thread is the only
-         drainer - and that same broker thread joins this worker in removePeer()
-         when a SET_CLUSTER swap drops every dialed link. Waiting here without a
-         bound deadlocks the two against each other: the broker waits for the
-         worker to exit, the worker waits for the broker to drain. The wait
-         rides out a burst; past it the message is dropped, as best-effort
-         delivery does everywhere else in the stack. */
-      bool wasEmpty = false;
-      if (!m_peerInboundQueue.push(env, PEER_INBOUND_WAIT, wasEmpty)) {
-        if (dropThrottle.ready()) {
-          Logger::Log(Logger::Warning, "Peer link '" + linkId + "' is delivering faster than this broker routes - inbound messages are being dropped");
-        }
-        return;
-      }
-
-      // Ping the broker poll awake only when the queue was empty - a non-empty
-      // queue means a wakeup is already pending. A refused send is also fine:
-      // the broker isn't polling yet and its poll-timeout drain still delivers.
-      if (wasEmpty) {
-        wakeBroker();
-      }
-    });
-
-    {
-      std::lock_guard<std::mutex> lock(m_peersMutex);
-      if (m_peers.count(key)) {
-        return;  // already linked; the unstarted worker is discarded here
-      }
-      // The same broker can be reached under two keys - dialed manually by
-      // address, then discovered by uuid. Both would deliver the same traffic,
-      // which the remote's dedup would discard, so keep only the first link.
-      // This matches on the address string, so it catches the identical-address
-      // case but not the same broker reached under two *different* addresses
-      // (a WISP_PEERS hostname vs the IP discovery derives from its beacon).
-      // That leaves a harmless duplicate link - deduplicated at both ends -
-      // rather than being closed; deduping it would need the remote's broker id
-      // over the link, which the peer protocol does not carry.
-      for (const auto& [existingKey, existing] : m_peers) {
-        if (existing.address == peerAddress) {
-          Logger::Log(Logger::Info, "Already linked to " + peerAddress + " under key " + existingKey + "; ignoring the duplicate link");
-          return;
-        }
-      }
-      worker->start();
-      PeerLink peer;
-      peer.address = peerAddress;
-      peer.linkId = config.clientId;
-      peer.worker = std::move(worker);
-      peer.inbox = inbox;
-      m_peers.emplace(key, std::move(peer));
-      m_interest.addDialed(key);
-    }
-    // The broker thread subscribes the link: it alone knows what is wanted, so
-    // no subscription can slip between reading that and the link existing.
-    m_linkNews = true;
-    Logger::Log(Logger::Info, "Connected to Peer: " + peerAddress);
-  } catch (const std::exception& e) {
-    Logger::Log(Logger::Error, "Could not open a peer link to " + peerAddress + ": " + e.what() +
-                                   " - out of file descriptors or threads? Skipping this peer.");
-  }
-}
-
-void Broker::removePeer(const std::string& key) {
-  std::unique_ptr<ZmqWorker> worker;
-  {
-    std::lock_guard<std::mutex> lock(m_peersMutex);
-    auto it = m_peers.find(key);
-    if (it == m_peers.end()) {
-      return;
-    }
-    worker = std::move(it->second.worker);
-    m_peers.erase(it);
-    m_interest.removeDialed(key);
-  }
-  // Join the worker thread outside the lock so forwarding isn't stalled.
-  disconnectPeerLink(*worker, m_brokerId);
-  worker->stop();
-  Logger::Log(Logger::Info, "Dropped peer: " + key);
-}
-
 void Broker::removeClient(std::string clientId, const std::string& reason) {
   Logger::Log(Logger::Info, "Removing Client: " + clientId + " (" + reason + ")");
 
   // Whatever it held may no longer be wanted by anyone.
-  {
-    std::lock_guard<std::mutex> lock(m_peersMutex);
-    if (const std::map<std::string, Origin>* held = m_subscriptions.subscriptionsOf(clientId)) {
-      for (const auto& entry : *held) {
-        m_interest.deferChange(entry.first);
-      }
+  if (const std::map<std::string, Origin>* held = m_subscriptions.subscriptionsOf(clientId)) {
+    for (const auto& entry : *held) {
+      m_interest.deferChange(entry.first);
     }
-    m_interest.removeInbound(clientId);
   }
+  m_interest.removeInbound(clientId);
 
   m_subscriptions.removeClient(clientId);
   m_clients.erase(clientId);
@@ -1080,35 +847,35 @@ bool Broker::refuseUnlinked(zmq::socket_t& socket, const broker::MessageHeader& 
 }
 
 void Broker::noteInterest(zmq::socket_t& socket, const std::string& topic) {
-  std::lock_guard<std::mutex> lock(m_peersMutex);
-  LinkInterestSink sink(socket, m_peers, m_brokerId);
+  LinkInterestSink sink(socket, m_peerLinks, m_brokerId);
   m_interest.noteChange(topic, sink);
 }
 
 void Broker::settleInterest(zmq::socket_t& socket) {
-  std::lock_guard<std::mutex> lock(m_peersMutex);
-  LinkInterestSink sink(socket, m_peers, m_brokerId);
+  LinkInterestSink sink(socket, m_peerLinks, m_brokerId);
   m_interest.settle(sink);
 }
 
 void Broker::greetInboundLink(zmq::socket_t& socket, const std::string& clientId) {
-  std::lock_guard<std::mutex> lock(m_peersMutex);
-  LinkInterestSink sink(socket, m_peers, m_brokerId);
+  LinkInterestSink sink(socket, m_peerLinks, m_brokerId);
   m_interest.greetInbound(clientId, sink);
 }
 
 void Broker::applyLinkNews(zmq::socket_t& socket) {
-  if (!m_linkNews.exchange(false)) {
+  PeerLinks::News news;
+  if (!m_peerLinks.takeNews(news)) {
     return;
   }
 
-  std::lock_guard<std::mutex> lock(m_peersMutex);
-  std::map<std::string, LinkNews> news;
-  for (const auto& [key, peer] : m_peers) {
-    news.emplace(key, peer.inbox->take());
+  for (const PeerLinks::Change& change : news.changes) {
+    if (change.isAdded) {
+      m_interest.addDialed(change.key);
+    } else {
+      m_interest.removeDialed(change.key);
+    }
   }
-  LinkInterestSink sink(socket, m_peers, m_brokerId);
-  m_interest.applyNews(news, sink);
+  LinkInterestSink sink(socket, m_peerLinks, m_brokerId);
+  m_interest.applyNews(news.heard, sink);
 }
 
 }  // namespace Wisp

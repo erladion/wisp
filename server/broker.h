@@ -3,23 +3,20 @@
 
 #include <zmq.hpp>
 
-#include <map>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <atomic>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 #include "config.h"
 #include "logger.h"
-#include "zmqworker.h"
-#include "safequeue.h"
 #include "deduphistory.h"
 #include "subscriptionregistry.h"
 #include "discovery.h"
 #include "meshinterest.h"
+#include "peerlinks.h"
 #include "wireframe.h"
 
 #include "broker.pb.h"
@@ -33,28 +30,7 @@ struct ClientState {
   uint64_t droppedMessages = 0;
 };
 
-// One link to a peer broker: the dialing worker, the address it dialed, and the
-// identity it presents there (which is what its subscriptions are made under).
-struct PeerLink {
-  std::string address;
-  std::string linkId;
-  std::unique_ptr<ZmqWorker> worker;
-  std::shared_ptr<LinkInbox> inbox;
-};
-
 namespace Detail {
-
-/* The ZMQ routing id a peer link presents on the remote's ROUTER.
-
-   Derived from the peer key, not just this broker's id: the same remote can be
-   linked under two keys (dialed manually by address, then discovered by uuid),
-   and two links claiming one identity make the remote's ROUTER drop one of the
-   colliding sessions. Deriving it per link also means a redialed peer reclaims
-   its own session rather than adding a second one.
-
-   Declared here so it can be tested directly; it is not part of the broker's
-   public surface. */
-std::string peerLinkId(const std::string& brokerId, const std::string& key);
 
 /* The TCP port other machines can reach a broker with these bind addresses on,
    which is what its beacons advertise. 0 if it only listens on this machine. */
@@ -132,10 +108,6 @@ public:
 
 private:
   void run(const std::vector<std::string>& addresses);
-  // Add/remove a peer link under `key` (a remote uuid for discovered peers, the
-  // address for manual ones). Adding is idempotent per key.
-  void addPeer(const std::string& key, const std::string& peerAddress);
-  void removePeer(const std::string& key);
   // `payload` is the received payload frame (empty message when there was
   // none); recipients share its bytes via zmq reference counting rather than
   // copying it per send.
@@ -156,15 +128,11 @@ private:
 
   // Forward an already-encoded message over every dialed link whose far side
   // wants it. Inbound links are subscribers, served by deliverToSubscribers.
-  void forwardToPeers(const std::string& topic, const std::string& headerBytes, zmq::message_t& payload);
+  void forwardToPeers(zmq::socket_t& socket, const std::string& topic, const std::string& headerBytes, const zmq::message_t& payload);
 
   // Record a delivery this client refused, against both the client and the
   // broker-wide total.
   void noteDroppedTo(const std::string& clientId);
-
-  // Record a message a peer link refused, and report periodically (see
-  // LogThrottle).
-  void notePeerDrop(const std::string& peerKey);
 
   /* Tell the brokers that dialed this one to stop, and forget them.
 
@@ -199,7 +167,8 @@ private:
   // A link that dialed this broker has (re)started its session.
   void greetInboundLink(zmq::socket_t& socket, const std::string& clientId);
 
-  // Take in what the dialed links have heard since the last call.
+  // Take in which links were dialed or dropped, and what they have heard, since
+  // the last call.
   void applyLinkNews(zmq::socket_t& socket);
 
   // Whether this report is one that lists the clients.
@@ -223,9 +192,9 @@ private:
 
   std::string m_brokerId;
 
-  // Client, subscription, dedup, and stats state is owned exclusively by the
+  // Client, subscription, interest, dedup, and stats state is owned exclusively by the
   // broker thread (run() and its callees) and intentionally unsynchronized.
-  // Other threads talk to it only through m_peerInboundQueue.
+  // Other threads talk to it only through m_peerLinks.
   std::unordered_map<std::string, ClientState> m_clients;
 
   SubscriptionRegistry m_subscriptions;
@@ -233,20 +202,9 @@ private:
   // Links told to unlink, by client id, with the cluster they were left in.
   std::unordered_map<std::string, std::string> m_unlinkedPeers;
 
-  // Set by other threads when some dialed link has news for the broker thread.
-  std::atomic<bool> m_linkNews;
-
-  // Exception: peers can be added/removed by the owning thread (connectToPeer)
-  // or the discovery thread while the broker thread floods messages to them,
-  // hence the dedicated mutex. Keyed by peer uuid (discovered) or address
-  // (manual) so a link can be torn down individually; the address is kept
-  // alongside so the same remote reached under two keys is only linked once.
-  std::mutex m_peersMutex;
-  std::unordered_map<std::string, PeerLink> m_peers;
-  // Shares the mutex, as adding and removing peers changes it.
   MeshInterest m_interest;
-
-  SafeQueue<Envelope> m_peerInboundQueue;
+  // Has a lock of its own: links are dialed and dropped from other threads.
+  PeerLinks m_peerLinks;
 
   // Optional LAN auto-discovery (set up by enableDiscovery, launched in start).
   std::unique_ptr<BrokerDiscovery> m_discovery;
@@ -269,7 +227,6 @@ private:
 
   uint64_t m_totalMessages;
   uint64_t m_totalDropped;
-  LogThrottle m_peerDropThrottle;
 
   // SUBSCRIBEs refused for exceeding the caps in config.h. Surfaced in
   // SystemStats: a rejected subscription is otherwise invisible to the

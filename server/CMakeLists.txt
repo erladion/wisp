@@ -5,6 +5,7 @@ set(WISP_BROKER_PUBLIC_HEADERS
     deduphistory.h
     discovery.h
     meshinterest.h
+    peerlinks.h
     subscriptionregistry.h
     broker.h
 )
@@ -18,6 +19,8 @@ add_library(WispBrokerObjects OBJECT
   discovery.cpp
   meshinterest.h
   meshinterest.cpp
+  peerlinks.h
+  peerlinks.cpp
 )
 set_target_properties(WispBrokerObjects PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(WispBrokerObjects PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -142,48 +141,6 @@ struct LinkNews {
   std::string remoteId;
 };
 
-/* Hands a dialed link's news from its worker thread to the broker thread.
-
-   Merged state rather than a queue: nothing is ever dropped for want of room,
-   and it is stored before any later message from the same broker is queued, so a
-   request can never overtake the interest its reply depends on. */
-struct LinkInbox {
-  std::mutex mutex;
-  LinkNews news;
-
-  void noteReset(const std::string& brokerId) {
-    std::lock_guard<std::mutex> lock(mutex);
-    news.reset = true;
-    news.snapshot = false;
-    news.heard.clear();
-    news.remoteId = brokerId;
-  }
-
-  void noteInterest(const std::string& brokerId, Interest::Kind kind, InterestMap topics) {
-    std::lock_guard<std::mutex> lock(mutex);
-    news.remoteId = brokerId;
-    if (kind == Interest::Kind::Snapshot) {
-      news.snapshot = true;
-      news.heard = std::move(topics);
-      return;
-    }
-    for (const auto& [topic, distance] : topics) {
-      if (news.heard.size() < MAX_HEARD_TOPICS || news.heard.count(topic) > 0) {
-        news.heard[topic] = distance;
-      }
-    }
-  }
-
-  // Everything since the last call. The broker's id stays, once known.
-  LinkNews take() {
-    std::lock_guard<std::mutex> lock(mutex);
-    LinkNews taken;
-    taken.remoteId = news.remoteId;
-    std::swap(taken, news);
-    return taken;
-  }
-};
-
 /* How MeshInterest reaches the far brokers. Each returns false if the message
    was not taken, which is then made up for later. */
 class InterestSink {
@@ -205,8 +162,7 @@ public:
    mesh one link at a time, whichever end dialed. See InterestMap for how it is
    kept from circulating forever.
 
-   Knows nothing of sockets or threads: the broker guards it with its peer mutex
-   and calls whatever reads the registry from the broker thread only. */
+   Knows nothing of sockets or threads; only the broker thread uses it. */
 class MeshInterest {
 public:
   /* Topics a link names individually before it asks for everything instead.
