@@ -129,8 +129,6 @@ inline void appendLengthDelimited(std::string& out, char tag, std::string_view b
   out.append(bytes.data(), bytes.size());
 }
 
-// The decoding half is public API; this is the spelling the templates below
-// were written against.
 /* True for a type that speaks protobuf's message API.
 
    Detected by the members encodePayload and tryUnpack below actually call,
@@ -147,6 +145,8 @@ struct IsProtobufMessage<T, std::void_t<decltype(std::declval<const T&>().Serial
                                         decltype(std::declval<T&>().ParseFromArray(nullptr, 0)), decltype(std::declval<T&>().Clear())>>
     : std::true_type {};
 
+// The decoding half is public API; this is the spelling the templates below
+// were written against.
 inline bool readAnyFrame(std::string_view raw, std::string_view& typeUrl, std::string_view& valueBytes) {
   return AnyFrame::read(raw, typeUrl, valueBytes);
 }
